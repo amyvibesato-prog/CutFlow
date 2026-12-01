@@ -31,7 +31,6 @@ import type {
 } from './types/cutflow';
 import { normalizeColorChannels } from './utils/colorChannels';
 import { exportConfigJson, parseAndValidateConfigJson } from './utils/configBackup';
-import { createDemoQueueItems } from './utils/demoFixtures';
 import {
   collectFilesFromDataTransfer,
   parsePrintJobFile,
@@ -48,7 +47,6 @@ export default function App() {
     processed: number;
     total: number;
   } | null>(null);
-  const [isLoadingDemo, setIsLoadingDemo] = useState(false);
 
   const [impositionResult, setImpositionResult] = useState<ImpositionResult | null>(
     null
@@ -391,23 +389,6 @@ export default function App() {
     [handleIngestFiles]
   );
 
-  const handleLoadDemo = useCallback(async () => {
-    if (isLoadingDemo) return;
-    setIsLoadingDemo(true);
-    try {
-      const demoItems = await createDemoQueueItems();
-      colorCounterRef.current += demoItems.length;
-      setQueue((prev) => [...prev, ...demoItems]);
-      setSelectedJobId((prev) => prev ?? demoItems[0]?.id ?? null);
-      markStaleIfCalculated();
-      showToast('success', t('toast.demoLoaded'));
-    } catch {
-      showToast('error', t('toast.demoErr'));
-    } finally {
-      setIsLoadingDemo(false);
-    }
-  }, [isLoadingDemo, showToast, markStaleIfCalculated, t]);
-
   const handleToggleEnabled = useCallback(
     (id: string) => {
       setQueue((prev) =>
@@ -628,7 +609,6 @@ export default function App() {
           items={queue}
           selectedJobId={selectedJobId}
           processingProgress={processingProgress}
-          isLoadingDemo={isLoadingDemo}
           onSelectJob={setSelectedJobId}
           onToggleEnabled={handleToggleEnabled}
           onUpdateQuantity={handleUpdateQuantity}
@@ -638,7 +618,6 @@ export default function App() {
           onDeleteJob={handleDeleteJob}
           onAddFiles={(files) => void handleIngestFiles(files)}
           onDropDataTransfer={(dt) => void handleDropDataTransfer(dt)}
-          onLoadDemo={() => void handleLoadDemo()}
           onOpenSetAllQuantity={() => setIsSetAllQtyOpen(true)}
         />
 

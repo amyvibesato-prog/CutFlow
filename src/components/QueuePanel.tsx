@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FolderPlus, Loader2, Plus, Sparkles, Upload } from 'lucide-react';
+import { FolderPlus, Loader2, Plus, Upload } from 'lucide-react';
 import type { PrintJobItem, RasterSizeMode } from '../types/cutflow';
 import { ACCEPTED_FILE_INPUT } from '../utils/fileParser';
 import { useI18n } from '../i18n/I18nContext';
@@ -9,7 +9,6 @@ interface QueuePanelProps {
   items: PrintJobItem[];
   selectedJobId: string | null;
   processingProgress: { processed: number; total: number } | null;
-  isLoadingDemo: boolean;
   onSelectJob: (id: string) => void;
   onToggleEnabled: (id: string) => void;
   onUpdateQuantity: (id: string, quantity: number) => void;
@@ -25,7 +24,6 @@ interface QueuePanelProps {
   onDeleteJob: (id: string) => void;
   onAddFiles: (files: File[]) => void;
   onDropDataTransfer: (dataTransfer: DataTransfer) => void;
-  onLoadDemo: () => void;
   onOpenSetAllQuantity: () => void;
 }
 
@@ -33,7 +31,6 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   items,
   selectedJobId,
   processingProgress,
-  isLoadingDemo,
   onSelectJob,
   onToggleEnabled,
   onUpdateQuantity,
@@ -43,7 +40,6 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   onDeleteJob,
   onAddFiles,
   onDropDataTransfer,
-  onLoadDemo,
   onOpenSetAllQuantity,
 }) => {
   const { t } = useI18n();
@@ -184,20 +180,6 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
               >
                 <Plus className="w-3.5 h-3.5 text-[#8B949E]" />
                 <span>{t('toolbar.addFiles')}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onLoadDemo}
-                disabled={isLoadingDemo}
-                className="h-8 px-3 rounded-md bg-[#3B82F6]/12 border border-[#3B82F6]/35 hover:bg-[#3B82F6]/20 hover:border-[#3B82F6]/60 text-[12.5px] font-medium text-[#60A5FA] flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {isLoadingDemo ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Sparkles className="w-3.5 h-3.5" />
-                )}
-                <span>{t('queue.loadDemo')}</span>
               </button>
             </div>
           </div>
