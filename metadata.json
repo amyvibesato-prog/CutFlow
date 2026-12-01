@@ -1,0 +1,6 @@
+{
+  "name": "CutFlow",
+  "description": "Офлайн-застосунок для спуску смуг та гільйотинної порізки друкованих аркушів",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
