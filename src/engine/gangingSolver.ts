@@ -33,6 +33,7 @@ interface EconomicParams {
   maxOverrunRatio: number;
   overrunWeight: number;
   makeReadySheets: number;
+  minSheetsPerForm: number;
   printableAreaMm2: number;
   layoutPriority: number;
 }
@@ -83,6 +84,18 @@ function deriveEconomicParams(
     overrunWeight = 0.65 - 0.57 * t;
   }
 
+  // Apply explicit user-configured overrun tolerance (maxOverrunPercent)
+  if (typeof settings.maxOverrunPercent === 'number' && Number.isFinite(settings.maxOverrunPercent)) {
+    const userRatio = Math.max(0, Math.min(5, settings.maxOverrunPercent / 100));
+    maxOverrunRatio = userRatio;
+    // Higher explicit tolerance reduces overrun penalty so the solver actively merges forms
+    const tolScale = Math.min(1, userRatio / 1.0);
+    overrunWeight = Math.max(0.05, overrunWeight * (1 - 0.72 * tolScale));
+    if (userRatio >= 0.3) {
+      formSetupPenalty = Math.max(formSetupPenalty, mr * 3 + 28 + userRatio * 40);
+    }
+  }
+
   const considerColorChannels = Boolean(settings.considerColorChannels);
   const plateUnitPenalty = formSetupPenalty / 2.5;
 
@@ -94,6 +107,7 @@ function deriveEconomicParams(
     maxOverrunRatio,
     overrunWeight,
     makeReadySheets: mr,
+    minSheetsPerForm: Math.max(0, Math.round(settings.minSheetsPerForm ?? 0)),
     printableAreaMm2,
     layoutPriority: settings.priority,
   };
@@ -200,11 +214,12 @@ function allocateSlotsProportionally(
 
 function evaluateCandidateForm(
   packed: PackedSheetResult,
-  copies: number,
+  rawCopies: number,
   activeStates: JobRunState[],
   econ: EconomicParams,
   existingFormCount: number
 ): EvaluatedFormCandidate {
+  const copies = Math.max(1, rawCopies);
   let usefulAreaMm2 = 0;
   let overrunAreaMm2 = 0;
   let totalUsedSheetAreaMm2 = 0;
@@ -287,11 +302,17 @@ function evaluateCandidateForm(
   const cutsPerFrame =
     packed.totalPlaced > 0 ? packed.cutLines.length / packed.totalPlaced : 0;
 
+  const belowMinSheetsPenalty =
+    econ.minSheetsPerForm > 0 && copies < econ.minSheetsPerForm
+      ? (econ.minSheetsPerForm - copies) * 2.5 + Math.max(25, econ.formSetupPenalty * 1.5)
+      : 0;
+
   const costPerUseful =
     (copies +
       setupCost +
       overrunSheetEquivalent * econ.overrunWeight +
-      residualTailPenalty) /
+      residualTailPenalty +
+      belowMinSheetsPenalty) /
     Math.max(0.05, usefulSheets);
 
   const cutComplexityPenalty = w * 0.004 * cutsPerFrame;
@@ -1476,10 +1497,22 @@ function computeWholeRunEconomicCost(
     ? totalPlates * econ.plateUnitPenalty
     : forms.length * econ.formSetupPenalty;
 
+  const belowMinPenalty =
+    econ.minSheetsPerForm > 0
+      ? forms.reduce(
+          (sum, f) =>
+            f.copies < econ.minSheetsPerForm
+              ? sum + 100_000 + (econ.minSheetsPerForm - f.copies) * 10
+              : sum,
+          0
+        )
+      : 0;
+
   return (
     totalNetSheets +
     setupCost +
-    totalOverrunSheetEquiv * econ.overrunWeight
+    totalOverrunSheetEquiv * econ.overrunWeight +
+    belowMinPenalty
   );
 }
 
@@ -1538,6 +1571,28 @@ export function solveGangedForms(
     }
   }
 
+  if (econ.minSheetsPerForm > 0) {
+    // Extra consolidation-focused candidate tuned specifically to eliminate short-run forms below minSheetsPerForm
+    const minRunEcon: EconomicParams = {
+      ...econ,
+      formSetupPenalty: Math.max(econ.formSetupPenalty, econ.minSheetsPerForm * 1.6 + 60),
+      plateUnitPenalty: Math.max(econ.plateUnitPenalty, (econ.minSheetsPerForm * 1.6 + 60) / 2.5),
+      maxOverrunRatio: Math.max(econ.maxOverrunRatio, 1.2),
+      overrunWeight: Math.min(econ.overrunWeight, 0.2),
+    };
+    const planE = runStrategyConsolidate(
+      validJobs,
+      preset,
+      printableWidthMm,
+      printableHeightMm,
+      settings,
+      minRunEcon
+    );
+    if (planE.length > 0) {
+      plans.push(planE);
+    }
+  }
+
   const nonEmpty = plans.filter((p) => p.length > 0);
   if (nonEmpty.length === 0) return [];
 
@@ -1553,7 +1608,163 @@ export function solveGangedForms(
     }
   }
 
+  // Hard invariant: never output any form with copies < minSheetsPerForm
+  if (econ.minSheetsPerForm > 0) {
+    return bestPlan.map((form) => {
+      if (form.copies >= econ.minSheetsPerForm) return form;
+      const enforcedCopies = econ.minSheetsPerForm;
+      return {
+        ...form,
+        copies: enforcedCopies,
+        breakdown: form.breakdown.map((b) => ({
+          ...b,
+          totalProduced: b.slotsOnForm * enforcedCopies,
+        })),
+      };
+    });
+  }
+
   return bestPlan;
+}
+
+function planSignature(forms: ImpositionForm[]): string {
+  return forms
+    .map((f) => {
+      const fSig = f.frames
+        .map(
+          (fr) =>
+            `${fr.jobId}@${Math.round(fr.xMm)}:${Math.round(fr.yMm)}:${Math.round(fr.widthMm)}x${Math.round(fr.heightMm)}`
+        )
+        .sort()
+        .join(',');
+      return `${f.copies}[${fSig}]`;
+    })
+    .join('||');
+}
+
+export function solveGangedFormsVariants(
+  validJobs: NormalizedJob[],
+  preset: SheetPreset,
+  printableWidthMm: number,
+  printableHeightMm: number,
+  settings: ImpositionSettings
+): ImpositionForm[][] {
+  if (validJobs.length === 0) return [];
+
+  const printableAreaMm2 = Math.max(1, printableWidthMm * printableHeightMm);
+  const econ = deriveEconomicParams(settings, printableAreaMm2);
+
+  const rawPlans: ImpositionForm[][] = [];
+
+  const pushPlan = (p: ImpositionForm[]) => {
+    if (p.length > 0) rawPlans.push(p);
+  };
+
+  // Core strategy variations
+  pushPlan(
+    runStrategyBalanced(validJobs, preset, printableWidthMm, printableHeightMm, settings, econ)
+  );
+  pushPlan(
+    runStrategyConsolidate(validJobs, preset, printableWidthMm, printableHeightMm, settings, econ)
+  );
+  pushPlan(
+    runStrategyWasteStrict(validJobs, preset, printableWidthMm, printableHeightMm, settings, econ)
+  );
+
+  if (econ.considerColorChannels) {
+    pushPlan(
+      runStrategyColorClustered(
+        validJobs,
+        preset,
+        printableWidthMm,
+        printableHeightMm,
+        settings,
+        econ
+      )
+    );
+  }
+
+  // Alternative job orderings & cutting priorities to produce genuinely different frame groupings/sorting
+  const byAreaDesc = [...validJobs].sort(
+    (a, b) =>
+      b.job.trimWidthMm * b.job.trimHeightMm - a.job.trimWidthMm * a.job.trimHeightMm
+  );
+  const byQtyAsc = [...validJobs].sort((a, b) => a.job.quantity - b.job.quantity);
+  const reversed = [...validJobs].reverse();
+
+  const altPrioritySettings: ImpositionSettings = {
+    ...settings,
+    priority: settings.priority >= 50 ? 0 : 100,
+  };
+  const altEcon = deriveEconomicParams(altPrioritySettings, printableAreaMm2);
+
+  pushPlan(
+    runStrategyBalanced(
+      byAreaDesc,
+      preset,
+      printableWidthMm,
+      printableHeightMm,
+      altPrioritySettings,
+      altEcon
+    )
+  );
+  pushPlan(
+    runStrategyConsolidate(
+      byQtyAsc,
+      preset,
+      printableWidthMm,
+      printableHeightMm,
+      settings,
+      econ
+    )
+  );
+  pushPlan(
+    runStrategyBalanced(
+      reversed,
+      preset,
+      printableWidthMm,
+      printableHeightMm,
+      settings,
+      { ...econ, maxOverrunRatio: Math.max(econ.maxOverrunRatio, 0.5) }
+    )
+  );
+
+  // Deduplicate and sort by economic cost (best first)
+  const unique: Array<{ plan: ImpositionForm[]; cost: number }> = [];
+  const seen = new Set<string>();
+
+  for (const plan of rawPlans) {
+    const sig = planSignature(plan);
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      unique.push({
+        plan,
+        cost: computeWholeRunEconomicCost(plan, validJobs, econ),
+      });
+    }
+  }
+
+  unique.sort((a, b) => a.cost - b.cost);
+  const topPlans = unique.slice(0, 8).map((u) => u.plan);
+
+  if (econ.minSheetsPerForm > 0) {
+    return topPlans.map((plan) =>
+      plan.map((form) => {
+        if (form.copies >= econ.minSheetsPerForm) return form;
+        const enforcedCopies = econ.minSheetsPerForm;
+        return {
+          ...form,
+          copies: enforcedCopies,
+          breakdown: form.breakdown.map((b) => ({
+            ...b,
+            totalProduced: b.slotsOnForm * enforcedCopies,
+          })),
+        };
+      })
+    );
+  }
+
+  return topPlans;
 }
 
 export function computeAverageUtilization(forms: ImpositionForm[]): {

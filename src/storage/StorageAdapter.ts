@@ -51,6 +51,8 @@ export const DEFAULT_SETTINGS: ImpositionSettings = {
   formEconomyPriority: 50,
   considerColorChannels: false,
   makereadySheets: 5,
+  minSheetsPerForm: 0,
+  maxOverrunPercent: 25,
   canvasViewMode: 'preview',
   activePresetId: DEFAULT_PRESETS[0].id,
   language: 'uk',
@@ -134,6 +136,18 @@ export function sanitizeSettings(
       raw.makereadySheets >= 0
         ? Math.round(raw.makereadySheets)
         : DEFAULT_SETTINGS.makereadySheets,
+    minSheetsPerForm:
+      typeof raw.minSheetsPerForm === 'number' &&
+      Number.isFinite(raw.minSheetsPerForm) &&
+      raw.minSheetsPerForm >= 0
+        ? Math.round(raw.minSheetsPerForm)
+        : DEFAULT_SETTINGS.minSheetsPerForm,
+    maxOverrunPercent:
+      typeof raw.maxOverrunPercent === 'number' &&
+      Number.isFinite(raw.maxOverrunPercent) &&
+      raw.maxOverrunPercent >= 0
+        ? Math.min(500, Math.round(raw.maxOverrunPercent))
+        : DEFAULT_SETTINGS.maxOverrunPercent,
     canvasViewMode:
       raw.canvasViewMode === 'blocks' || raw.canvasViewMode === 'preview'
         ? raw.canvasViewMode

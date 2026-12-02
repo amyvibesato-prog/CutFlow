@@ -11,6 +11,9 @@ interface SheetFrameLayerProps {
   jobsById: Map<string, PrintJobItem>;
   viewMode: CanvasViewMode;
   selectedJobId: string | null;
+  selectedFrameId: string | null;
+  swapSourceFrameId: string | null;
+  swapEligibleFrameIds: Set<string>;
   hoveredFrameId: string | null;
   effectiveScale: number;
   onHoverFrame: (
@@ -33,6 +36,9 @@ export const SheetFrameLayer: React.FC<SheetFrameLayerProps> = ({
   jobsById,
   viewMode,
   selectedJobId,
+  selectedFrameId,
+  swapSourceFrameId,
+  swapEligibleFrameIds,
   hoveredFrameId,
   effectiveScale,
   onHoverFrame,
@@ -58,9 +64,12 @@ export const SheetFrameLayer: React.FC<SheetFrameLayerProps> = ({
       {frames.map((frame) => {
         const job = jobsById.get(frame.jobId);
         const imgHref = job?.previewDataUrl || job?.thumbnailDataUrl || '';
+        const isExactSelected = selectedFrameId === frame.id;
+        const isSwapTarget = swapEligibleFrameIds.has(frame.id);
+        const isSwapSource = swapSourceFrameId === frame.id;
         const isSelected = selectedJobId !== null && frame.jobId === selectedJobId;
         const isHovered = hoveredFrameId === frame.id;
-        const isHighlighted = isSelected || isHovered;
+        const isHighlighted = isExactSelected || isSelected || isHovered;
 
         const cx = frame.xMm + frame.widthMm / 2;
         const cy = frame.yMm + frame.heightMm / 2;
@@ -90,6 +99,7 @@ export const SheetFrameLayer: React.FC<SheetFrameLayerProps> = ({
         return (
           <g
             key={frame.id}
+            data-frame-id={frame.id}
             data-frame-job-id={frame.jobId}
             onPointerEnter={(e) => onHoverFrame(frame, e)}
             onPointerMove={(e) => onHoverFrame(frame, e)}
@@ -143,14 +153,24 @@ export const SheetFrameLayer: React.FC<SheetFrameLayerProps> = ({
                   y={frame.yMm}
                   width={frame.widthMm}
                   height={frame.heightMm}
-                  fill="none"
-                  stroke={isHighlighted ? '#3B82F6' : '#30363D'}
+                  fill={isSwapTarget ? '#10B981' : 'none'}
+                  fillOpacity={isSwapTarget ? (isHovered ? 0.22 : 0.12) : 0}
+                  stroke={
+                    isSwapTarget
+                      ? '#10B981'
+                      : isSwapSource || isExactSelected || isHighlighted
+                        ? '#3B82F6'
+                        : '#30363D'
+                  }
+                  strokeDasharray={isSwapTarget ? `${px(5)} ${px(3)}` : undefined}
                   strokeWidth={
-                    isHovered
-                      ? Math.max(0.75, px(2.2))
-                      : isSelected
-                        ? Math.max(0.55, px(1.6))
-                        : Math.max(0.25, px(0.8))
+                    isSwapTarget || isSwapSource || isExactSelected
+                      ? Math.max(0.85, px(2.4))
+                      : isHovered
+                        ? Math.max(0.75, px(2.2))
+                        : isSelected
+                          ? Math.max(0.55, px(1.6))
+                          : Math.max(0.25, px(0.8))
                   }
                   pointerEvents="none"
                 />
@@ -163,15 +183,24 @@ export const SheetFrameLayer: React.FC<SheetFrameLayerProps> = ({
                   y={frame.yMm}
                   width={frame.widthMm}
                   height={frame.heightMm}
-                  fill={frame.colorTag}
-                  fillOpacity={isHighlighted ? 0.35 : 0.22}
-                  stroke={isHighlighted ? '#3B82F6' : frame.colorTag}
+                  fill={isSwapTarget ? '#10B981' : frame.colorTag}
+                  fillOpacity={isSwapTarget ? 0.28 : isHighlighted ? 0.35 : 0.22}
+                  stroke={
+                    isSwapTarget
+                      ? '#10B981'
+                      : isSwapSource || isExactSelected || isHighlighted
+                        ? '#3B82F6'
+                        : frame.colorTag
+                  }
+                  strokeDasharray={isSwapTarget ? `${px(5)} ${px(3)}` : undefined}
                   strokeWidth={
-                    isHovered
-                      ? Math.max(0.75, px(2.2))
-                      : isSelected
-                        ? Math.max(0.6, px(1.6))
-                        : Math.max(0.35, px(1))
+                    isSwapTarget || isSwapSource || isExactSelected
+                      ? Math.max(0.85, px(2.4))
+                      : isHovered
+                        ? Math.max(0.75, px(2.2))
+                        : isSelected
+                          ? Math.max(0.6, px(1.6))
+                          : Math.max(0.35, px(1))
                   }
                 />
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Lock, Minus, Plus, RotateCw, Trash2 } from 'lucide-react';
+import { Check, ExternalLink, Lock, Minus, Plus, RotateCw, Trash2 } from 'lucide-react';
 import type { PrintJobItem, RasterSizeMode } from '../types/cutflow';
 import {
   formatChannelsShortLabel,
@@ -24,6 +24,7 @@ interface QueueItemCardProps {
     widthMm?: number,
     heightMm?: number
   ) => void;
+  onOpenOriginal: (item: PrintJobItem) => void;
   onDelete: (id: string) => void;
 }
 
@@ -36,6 +37,7 @@ export const QueueItemCard: React.FC<QueueItemCardProps> = ({
   onToggleLockRotation,
   onUpdateColorChannels,
   onUpdateRasterSize,
+  onOpenOriginal,
   onDelete,
 }) => {
   const { locale, t } = useI18n();
@@ -133,6 +135,19 @@ export const QueueItemCard: React.FC<QueueItemCardProps> = ({
         <span className="px-1.5 py-0.5 rounded bg-[#21262D] border border-[#30363D] text-[10px] font-semibold text-[#8B949E] shrink-0">
           {item.fileType}
         </span>
+
+        <button
+          type="button"
+          aria-label={t('queue.openOriginalTitle')}
+          title={t('queue.openOriginalTitle')}
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenOriginal(item);
+          }}
+          className="p-1 rounded text-[#8B949E] hover:text-[#60A5FA] hover:bg-[#3B82F6]/15 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-all cursor-pointer shrink-0"
+        >
+          <ExternalLink className="w-3.5 h-3.5" />
+        </button>
 
         <button
           type="button"

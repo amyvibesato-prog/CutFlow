@@ -310,6 +310,80 @@ export const SettingsReportPanel: React.FC<SettingsReportPanelProps> = ({
             )}
           </div>
 
+          {/* Minimum Sheets Per Form */}
+          <div className="flex items-center justify-between gap-3 pt-1 border-t border-[#21262D]">
+            <div className="min-w-0">
+              <label
+                htmlFor="min-sheets-per-form"
+                className="block text-[12px] font-medium text-[#E6EDF3]"
+              >
+                {t('panel.minSheetsLabel')}
+              </label>
+              <span className="block text-[10.5px] text-[#8B949E]">
+                {t('panel.minSheetsHint')}
+              </span>
+            </div>
+            <div className="relative w-24 shrink-0">
+              <input
+                id="min-sheets-per-form"
+                type="number"
+                min={0}
+                max={100000}
+                step={10}
+                value={settings.minSheetsPerForm}
+                onChange={(e) =>
+                  handleNumberChange(e.target.value, 0, 100000, (val) =>
+                    onUpdateSettings({
+                      ...settings,
+                      minSheetsPerForm: Math.round(val),
+                    })
+                  )
+                }
+                className="no-spinner w-full h-7 pl-2.5 pr-9 rounded bg-[#1C2128] border border-[#30363D] focus:border-[#3B82F6] focus:outline-none text-[12px] text-[#E6EDF3] text-right tabular-nums"
+              />
+              <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10.5px] text-[#8B949E]">
+                {t('common.sheets')}
+              </span>
+            </div>
+          </div>
+
+          {/* Allowed Overrun Tolerance (%) */}
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <div className="min-w-0">
+              <label
+                htmlFor="max-overrun-percent"
+                className="block text-[12px] font-medium text-[#E6EDF3]"
+              >
+                {t('panel.maxOverrunLabel')}
+              </label>
+              <span className="block text-[10.5px] text-[#8B949E]">
+                {t('panel.maxOverrunHint')}
+              </span>
+            </div>
+            <div className="relative w-24 shrink-0">
+              <input
+                id="max-overrun-percent"
+                type="number"
+                min={0}
+                max={500}
+                step={5}
+                value={settings.maxOverrunPercent}
+                onChange={(e) =>
+                  handleNumberChange(e.target.value, 0, 500, (val) =>
+                    onUpdateSettings({
+                      ...settings,
+                      maxOverrunPercent: Math.round(val),
+                    })
+                  )
+                }
+                className="no-spinner w-full h-7 pl-2.5 pr-7 rounded bg-[#1C2128] border border-[#30363D] focus:border-[#3B82F6] focus:outline-none text-[12px] text-[#E6EDF3] text-right tabular-nums"
+              />
+              <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10.5px] text-[#8B949E]">
+                %
+              </span>
+            </div>
+          </div>
+
           {/* Priority Slider */}
           <div className="space-y-2 pt-1">
             <div className="flex items-center justify-between gap-2">
@@ -583,6 +657,27 @@ export const SettingsReportPanel: React.FC<SettingsReportPanelProps> = ({
             </div>
           </div>
 
+          {/* Below Minimum Sheets Warning Box */}
+          {impositionResult &&
+            settings.minSheetsPerForm > 0 &&
+            impositionResult.forms.some((f) => f.copies < settings.minSheetsPerForm) && (
+              <div className="rounded-md bg-amber-500/10 border border-amber-500/35 px-3 py-2 text-[11.5px] text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  {t('panel.belowMinWarning', {
+                    min: settings.minSheetsPerForm,
+                    list: impositionResult.forms
+                      .filter((f) => f.copies < settings.minSheetsPerForm)
+                      .map(
+                        (f) =>
+                          `${t('common.formNumber', { n: f.formNumber })} (${f.copies} ${t('common.sheets')})`
+                      )
+                      .join(', '),
+                  })}
+                </span>
+              </div>
+            )}
+
           {/* Unfitted Jobs Warning Box */}
           {impositionResult && impositionResult.unfittedJobs.length > 0 && (
             <div
@@ -636,11 +731,21 @@ export const SettingsReportPanel: React.FC<SettingsReportPanelProps> = ({
                             frames: form.frames.length,
                           })}
                         </span>
-                        {form.isGangRemainder && (
-                          <span className="px-1.5 py-0.5 rounded bg-[#3B82F6]/15 text-[10px] font-medium text-[#60A5FA] shrink-0">
-                            {t('panel.gangBadge')}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1 shrink-0">
+                          {settings.minSheetsPerForm > 0 &&
+                            form.copies < settings.minSheetsPerForm && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-medium text-amber-300 shrink-0">
+                                {t('panel.belowMinBadge', {
+                                  min: settings.minSheetsPerForm,
+                                })}
+                              </span>
+                            )}
+                          {form.isGangRemainder && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#3B82F6]/15 text-[10px] font-medium text-[#60A5FA] shrink-0">
+                              {t('panel.gangBadge')}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       {settings.considerColorChannels && (
                         <div className="mt-1 flex items-center gap-1.5 text-[10.5px] text-[#8B949E] tabular-nums">

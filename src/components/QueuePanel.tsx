@@ -21,6 +21,7 @@ interface QueuePanelProps {
     widthMm?: number,
     heightMm?: number
   ) => void;
+  onOpenOriginalJob: (item: PrintJobItem) => void;
   onDeleteJob: (id: string) => void;
   onAddFiles: (files: File[]) => void;
   onDropDataTransfer: (dataTransfer: DataTransfer) => void;
@@ -37,6 +38,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   onToggleLockRotation,
   onUpdateColorChannels,
   onUpdateRasterSize,
+  onOpenOriginalJob,
   onDeleteJob,
   onAddFiles,
   onDropDataTransfer,
@@ -197,6 +199,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                 onToggleLockRotation={onToggleLockRotation}
                 onUpdateColorChannels={onUpdateColorChannels}
                 onUpdateRasterSize={onUpdateRasterSize}
+                onOpenOriginal={onOpenOriginalJob}
                 onDelete={onDeleteJob}
               />
             </div>

@@ -38,6 +38,8 @@ export interface ImpositionSettings {
   makereadySheets: number;
   canvasViewMode: CanvasViewMode;
   activePresetId: string;
+  minSheetsPerForm: number;
+  maxOverrunPercent: number;
   language: Locale;
 }
 
@@ -68,6 +70,7 @@ export interface PrintJobItem {
   colorChannels: string[];
   colorDetectedAuto?: boolean;
   sourceBytes?: Uint8Array;
+  sourceFilePath?: string;
   isDemo?: boolean;
 }
 

@@ -5,12 +5,15 @@ import { QueuePanel } from './components/QueuePanel';
 import { SetAllQuantityModal } from './components/SetAllQuantityModal';
 import { SettingsReportPanel } from './components/SettingsReportPanel';
 import { SheetCanvas, type CanvasCommand } from './components/SheetCanvas';
+import type { SavedLayoutSnapshot } from './components/canvas/SavedLayoutsPopover';
 import { SheetFormatModal } from './components/SheetFormatModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import { TitleBar } from './components/TitleBar';
 import { Toolbar } from './components/Toolbar';
+import { UpdateModal } from './components/UpdateModal';
 import { ConfirmModal } from './components/ui/ConfirmModal';
 import { ToastContainer } from './components/ui/ToastContainer';
-import { runImposition } from './engine/impositionEngine';
+import { runImposition, runImpositionVariants } from './engine/impositionEngine';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { I18nProvider } from './i18n/I18nContext';
 import { translate, type TranslationKey } from './i18n/translations';
@@ -29,6 +32,7 @@ import type {
   ToastMessage,
   ToastType,
 } from './types/cutflow';
+import type { UpdaterStatusPayload } from './types/desktop';
 import { normalizeColorChannels } from './utils/colorChannels';
 import { exportConfigJson, parseAndValidateConfigJson } from './utils/configBackup';
 import {
@@ -37,6 +41,13 @@ import {
   partitionSupportedFiles,
   recalculateRasterItem,
 } from './utils/fileParser';
+import {
+  cycleAllFormsLayoutVariants,
+  cycleFormLayoutVariant,
+  removeFrameFromForm,
+  replaceFrameJobOnForm,
+  swapFramesOnForm,
+} from './utils/formMutations';
 
 export default function App() {
   const [presets, setPresets] = useState<SheetPreset[]>(DEFAULT_PRESETS);
@@ -51,6 +62,12 @@ export default function App() {
   const [impositionResult, setImpositionResult] = useState<ImpositionResult | null>(
     null
   );
+  const [savedSnapshots, setSavedSnapshots] = useState<SavedLayoutSnapshot[]>([]);
+  const snapshotSeqRef = useRef(0);
+  const planVariantsRef = useRef<{
+    plans: ImpositionResult[];
+    index: number;
+  } | null>(null);
   const [activeFormIndex, setActiveFormIndex] = useState(0);
   const [isResultStale, setIsResultStale] = useState(false);
 
@@ -60,6 +77,40 @@ export default function App() {
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isDetailedReportOpen, setIsDetailedReportOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
+  const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
+
+  const isElectron = Boolean(window.cutflowDesktop?.isElectron);
+  const [appVersion, setAppVersion] = useState('1.0.0');
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatusPayload>({
+    state: 'idle',
+  });
+
+  useEffect(() => {
+    const api = window.cutflowDesktop;
+    if (!api) return;
+
+    void api.getVersion().then((ver) => {
+      if (ver) setAppVersion(ver);
+    });
+    void api.isMaximized().then(setIsMaximized);
+
+    const unsubMax = api.onMaximizedChanged(setIsMaximized);
+    const unsubUpd = api.onUpdaterStatus((payload) => {
+      setUpdaterStatus(payload);
+      if (payload.state === 'available' && payload.version) {
+        const skipped = localStorage.getItem('cutflow_skipped_update_version');
+        if (skipped !== payload.version) {
+          setIsUpdateModalOpen(true);
+        }
+      }
+    });
+
+    return () => {
+      unsubMax();
+      unsubUpd();
+    };
+  }, []);
 
   const [showCutLines, setShowCutLines] = useState(true);
   const [showCropMarks, setShowCropMarks] = useState(true);
@@ -302,7 +353,7 @@ export default function App() {
   const handleImportConfig = useCallback(
     (rawText: string) => {
       const result = parseAndValidateConfigJson(rawText, settings.language);
-      if (!result.ok) {
+      if ('error' in result) {
         showToast('error', result.error);
         return;
       }
@@ -493,6 +544,9 @@ export default function App() {
     setQueue([]);
     setSelectedJobId(null);
     setImpositionResult(null);
+    setSavedSnapshots([]);
+    snapshotSeqRef.current = 0;
+    planVariantsRef.current = null;
     setActiveFormIndex(0);
     setIsResultStale(false);
     setIsClearConfirmOpen(false);
@@ -502,6 +556,7 @@ export default function App() {
   const handleCalculateLayout = useCallback(() => {
     const result = runImposition(queue, activePreset, settings);
     setImpositionResult(result);
+    planVariantsRef.current = null;
     setActiveFormIndex(0);
     setIsResultStale(false);
 
@@ -517,7 +572,23 @@ export default function App() {
 
     const totalGross =
       result.totalNetSheets + result.totalForms * settings.makereadySheets;
-    if (result.unfittedJobs.length > 0) {
+    const belowMinForms =
+      settings.minSheetsPerForm > 0
+        ? result.forms.filter((f) => f.copies < settings.minSheetsPerForm)
+        : [];
+
+    if (belowMinForms.length > 0) {
+      const list = belowMinForms
+        .map(
+          (f) =>
+            `${t('common.formNumber', { n: f.formNumber })} (${f.copies} ${t('common.sheets')})`
+        )
+        .join(', ');
+      showToast(
+        'error',
+        t('panel.belowMinWarning', { min: settings.minSheetsPerForm, list })
+      );
+    } else if (result.unfittedJobs.length > 0) {
       showToast(
         'info',
         t('toast.calcWithUnfitted', {
@@ -546,12 +617,236 @@ export default function App() {
     isClearConfirmOpen ||
     isExportModalOpen ||
     isDetailedReportOpen ||
-    isShortcutsModalOpen;
+    isShortcutsModalOpen ||
+    isUpdateModalOpen;
 
   const issueCanvasCommand = useCallback((type: CanvasCommand['type']) => {
     canvasCommandSeqRef.current += 1;
     setCanvasCommand({ id: canvasCommandSeqRef.current, type });
   }, []);
+
+  const handleSwapFrames = useCallback(
+    (frameIdA: string, frameIdB: string) => {
+      setImpositionResult((prev) => {
+        if (!prev) return prev;
+        return swapFramesOnForm(
+          prev,
+          activeFormIndex,
+          frameIdA,
+          frameIdB,
+          activePreset,
+          jobsById,
+          settings
+        );
+      });
+      showToast('success', t('frameEdit.toastSwapped'));
+    },
+    [activeFormIndex, activePreset, jobsById, settings, showToast, t]
+  );
+
+  const handleReplaceFrameJob = useCallback(
+    (frameId: string, targetJobId: string) => {
+      const targetJob = jobsById.get(targetJobId);
+      if (!targetJob) return;
+      setImpositionResult((prev) => {
+        if (!prev) return prev;
+        return replaceFrameJobOnForm(
+          prev,
+          activeFormIndex,
+          frameId,
+          targetJob,
+          activePreset,
+          jobsById,
+          settings
+        );
+      });
+      setSelectedJobId(targetJob.id);
+      showToast('success', t('frameEdit.toastReplaced', { name: targetJob.fileName }));
+    },
+    [activeFormIndex, activePreset, jobsById, settings, showToast, t]
+  );
+
+  const handleRemoveFrame = useCallback(
+    (frameId: string) => {
+      setImpositionResult((prev) => {
+        if (!prev) return prev;
+        return removeFrameFromForm(
+          prev,
+          activeFormIndex,
+          frameId,
+          activePreset,
+          jobsById,
+          settings
+        );
+      });
+      showToast('info', t('frameEdit.toastRemoved'));
+    },
+    [activeFormIndex, activePreset, jobsById, settings, showToast, t]
+  );
+
+  const handleOpenOriginalJob = useCallback(
+    async (item: PrintJobItem) => {
+      const api = window.cutflowDesktop;
+      if (api?.openExternalFile) {
+        const res = await api.openExternalFile({
+          filePath: item.sourceFilePath,
+          fileName: item.fileName,
+          bytes: item.sourceBytes,
+        });
+        if (!res.ok) {
+          showToast('error', t('queue.openOriginalErr', { name: item.fileName }));
+        }
+        return;
+      }
+      // Browser fallback
+      if (item.sourceBytes && item.sourceBytes.length > 0) {
+        const blob = new Blob([new Uint8Array(item.sourceBytes)], {
+          type: item.mimeType || 'application/octet-stream',
+        });
+        const url = URL.createObjectURL(blob);
+        window.open(url, '_blank', 'noopener,noreferrer');
+        window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } else {
+        showToast('error', t('queue.openOriginalErr', { name: item.fileName }));
+      }
+    },
+    [showToast, t]
+  );
+
+  const handleCycleFormLayout = useCallback(() => {
+    if (!impositionResult) return;
+    const outcome = cycleFormLayoutVariant(
+      impositionResult,
+      activeFormIndex,
+      activePreset,
+      queue,
+      jobsById,
+      settings
+    );
+    if (!outcome.changed) {
+      showToast('info', t('canvas.toastLayoutSingle'));
+      return;
+    }
+    setImpositionResult(outcome.result);
+    const updatedForm = outcome.result.forms[activeFormIndex];
+    showToast(
+      'info',
+      t('canvas.toastLayoutVariant', {
+        current: outcome.variantIndex + 1,
+        total: outcome.totalVariants,
+        util: updatedForm?.utilizationPercent.toFixed(1) ?? '0',
+        cuts: updatedForm?.cutLines.length ?? 0,
+      })
+    );
+  }, [impositionResult, activeFormIndex, activePreset, queue, jobsById, settings, showToast, t]);
+
+  const handleSaveSnapshot = useCallback(() => {
+    if (!impositionResult || impositionResult.forms.length === 0) return;
+    snapshotSeqRef.current += 1;
+    const nextNumber = snapshotSeqRef.current;
+    const cloned = structuredClone(impositionResult);
+    const entry: SavedLayoutSnapshot = {
+      id: `snap-${Date.now()}-${nextNumber}`,
+      index: nextNumber,
+      savedAt: Date.now(),
+      presetName: activePreset.name,
+      activeFormIndex,
+      result: cloned,
+    };
+    setSavedSnapshots((prev) => [entry, ...prev]);
+    showToast(
+      'success',
+      t('canvas.toastSnapshotSaved', {
+        n: nextNumber,
+        forms: cloned.totalForms,
+        sheets: cloned.totalNetSheets,
+      })
+    );
+  }, [impositionResult, activePreset.name, activeFormIndex, showToast, t]);
+
+  const handleRestoreSnapshot = useCallback(
+    (snapshotId: string) => {
+      const target = savedSnapshots.find((s) => s.id === snapshotId);
+      if (!target) return;
+      const restored = structuredClone(target.result);
+      setImpositionResult(restored);
+      setActiveFormIndex(
+        Math.min(
+          target.activeFormIndex,
+          Math.max(0, restored.forms.length - 1)
+        )
+      );
+      planVariantsRef.current = null;
+      setIsResultStale(false);
+      showToast(
+        'info',
+        t('canvas.toastSnapshotRestored', {
+          n: target.index,
+          forms: restored.totalForms,
+          sheets: restored.totalNetSheets,
+        })
+      );
+    },
+    [savedSnapshots, showToast, t]
+  );
+
+  const handleDeleteSnapshot = useCallback((snapshotId: string) => {
+    setSavedSnapshots((prev) => prev.filter((s) => s.id !== snapshotId));
+  }, []);
+
+  const handleClearSnapshots = useCallback(() => {
+    setSavedSnapshots([]);
+  }, []);
+
+  const handleCycleAllFormsLayout = useCallback(() => {
+    if (!impositionResult) return;
+
+    // Build full alternative multi-form plans (different sorting, ganging, and cutting orientations)
+    let cache = planVariantsRef.current;
+    if (!cache || cache.plans.length === 0) {
+      const plans = runImpositionVariants(queue, activePreset, settings);
+      cache = { plans, index: 0 };
+      planVariantsRef.current = cache;
+    }
+
+    if (cache.plans.length > 1) {
+      const nextIdx = (cache.index + 1) % cache.plans.length;
+      cache.index = nextIdx;
+      const nextPlan = structuredClone(cache.plans[nextIdx]);
+      setImpositionResult(nextPlan);
+      setActiveFormIndex((prev) => Math.min(prev, Math.max(0, nextPlan.forms.length - 1)));
+      setIsResultStale(false);
+      showToast(
+        'info',
+        t('canvas.toastAllPlansSwitched', {
+          current: nextIdx + 1,
+          total: cache.plans.length,
+          forms: nextPlan.totalForms,
+          sheets: nextPlan.totalNetSheets,
+          util: nextPlan.averageUtilizationPercent.toFixed(1),
+        })
+      );
+      return;
+    }
+
+    // Fallback: cycle frame placements inside each form if only 1 global plan exists
+    const outcome = cycleAllFormsLayoutVariants(
+      impositionResult,
+      activePreset,
+      queue,
+      jobsById,
+      settings
+    );
+    if (outcome.changedFormsCount === 0) {
+      showToast('info', t('canvas.toastAllLayoutsNone'));
+      return;
+    }
+    setImpositionResult(outcome.result);
+    showToast(
+      'info',
+      t('canvas.toastAllLayoutsChanged', { count: outcome.changedFormsCount })
+    );
+  }, [impositionResult, activePreset, queue, jobsById, settings, showToast, t]);
 
   useKeyboardShortcuts({
     hasOpenModal,
@@ -590,6 +885,16 @@ export default function App() {
   return (
     <I18nProvider locale={settings.language} onChangeLocale={handleChangeLanguage}>
       <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0D1117] text-[#E6EDF3]">
+      <TitleBar
+        appVersion={appVersion}
+        isElectron={isElectron}
+        isMaximized={isMaximized}
+        updaterStatus={updaterStatus}
+        onMinimize={() => void window.cutflowDesktop?.minimize()}
+        onToggleMaximize={() => void window.cutflowDesktop?.toggleMaximize()}
+        onClose={() => void window.cutflowDesktop?.close()}
+        onOpenUpdates={() => setIsUpdateModalOpen(true)}
+      />
       <Toolbar
         presets={presets}
         activePresetId={activePreset.id}
@@ -615,6 +920,7 @@ export default function App() {
           onToggleLockRotation={handleToggleLockRotation}
           onUpdateColorChannels={handleUpdateColorChannels}
           onUpdateRasterSize={handleUpdateRasterSize}
+          onOpenOriginalJob={(item) => void handleOpenOriginalJob(item)}
           onDeleteJob={handleDeleteJob}
           onAddFiles={(files) => void handleIngestFiles(files)}
           onDropDataTransfer={(dt) => void handleDropDataTransfer(dt)}
@@ -633,9 +939,20 @@ export default function App() {
           forms={impositionResult?.forms ?? []}
           activeFormIndex={activeFormIndex}
           onSelectForm={setActiveFormIndex}
+          queue={queue}
           jobsById={jobsById}
           selectedJobId={selectedJobId}
           onSelectJob={setSelectedJobId}
+          onSwapFrames={handleSwapFrames}
+          onReplaceFrameJob={handleReplaceFrameJob}
+          onRemoveFrame={handleRemoveFrame}
+          onCycleFormLayout={handleCycleFormLayout}
+          onCycleAllFormsLayout={handleCycleAllFormsLayout}
+          savedSnapshots={savedSnapshots}
+          onSaveSnapshot={handleSaveSnapshot}
+          onRestoreSnapshot={handleRestoreSnapshot}
+          onDeleteSnapshot={handleDeleteSnapshot}
+          onClearSnapshots={handleClearSnapshots}
           cropMarks={settings.cropMarks}
           showCutLines={showCutLines}
           onToggleCutLines={() => setShowCutLines((prev) => !prev)}
@@ -712,6 +1029,20 @@ export default function App() {
       <ShortcutsModal
         isOpen={isShortcutsModalOpen}
         onClose={() => setIsShortcutsModalOpen(false)}
+      />
+
+      <UpdateModal
+        isOpen={isUpdateModalOpen}
+        appVersion={appVersion}
+        isElectron={isElectron}
+        status={updaterStatus}
+        onClose={() => setIsUpdateModalOpen(false)}
+        onCheck={() => void window.cutflowDesktop?.checkForUpdates()}
+        onDownload={() => void window.cutflowDesktop?.downloadUpdate()}
+        onInstall={() => void window.cutflowDesktop?.installUpdate()}
+        onSkipVersion={(version) => {
+          localStorage.setItem('cutflow_skipped_update_version', version);
+        }}
       />
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

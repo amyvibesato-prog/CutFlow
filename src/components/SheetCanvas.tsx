@@ -1,5 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Crosshair, Minus, Plus, Scissors } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Bookmark,
+  Crosshair,
+  Minus,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Scissors,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   getPrintableArea,
   type CanvasViewMode,
@@ -10,8 +21,14 @@ import {
   type SheetPreset,
 } from '../types/cutflow';
 import { generateCropMarks } from '../utils/cropMarks';
+import { canSwapFrames, getCompatibleJobsForSlot } from '../utils/formMutations';
 import { useI18n } from '../i18n/I18nContext';
+import {
+  SavedLayoutsPopover,
+  type SavedLayoutSnapshot,
+} from './canvas/SavedLayoutsPopover';
 import { SheetFrameLayer } from './canvas/SheetFrameLayer';
+import { CustomSelect } from './ui/CustomSelect';
 
 export interface CanvasCommand {
   id: number;
@@ -25,9 +42,20 @@ interface SheetCanvasProps {
   forms: ImpositionForm[];
   activeFormIndex: number;
   onSelectForm: (index: number) => void;
+  queue: PrintJobItem[];
   jobsById: Map<string, PrintJobItem>;
   selectedJobId: string | null;
   onSelectJob: (jobId: string | null) => void;
+  onSwapFrames: (frameIdA: string, frameIdB: string) => void;
+  onReplaceFrameJob: (frameId: string, targetJobId: string) => void;
+  onRemoveFrame: (frameId: string) => void;
+  onCycleFormLayout: () => void;
+  onCycleAllFormsLayout: () => void;
+  savedSnapshots: SavedLayoutSnapshot[];
+  onSaveSnapshot: () => void;
+  onRestoreSnapshot: (snapshotId: string) => void;
+  onDeleteSnapshot: (snapshotId: string) => void;
+  onClearSnapshots: () => void;
   cropMarks: CropMarkSettings;
   showCutLines: boolean;
   onToggleCutLines: () => void;
@@ -58,9 +86,20 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   forms,
   activeFormIndex,
   onSelectForm,
+  queue,
   jobsById,
   selectedJobId,
   onSelectJob,
+  onSwapFrames,
+  onReplaceFrameJob,
+  onRemoveFrame,
+  onCycleFormLayout,
+  onCycleAllFormsLayout,
+  savedSnapshots,
+  onSaveSnapshot,
+  onRestoreSnapshot,
+  onDeleteSnapshot,
+  onClearSnapshots,
   cropMarks,
   showCutLines,
   onToggleCutLines,
@@ -79,6 +118,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     panX: 0,
     panY: 0,
     clickedJobId: null as string | null,
+    clickedFrameId: null as string | null,
   });
   const hasInitializedRef = useRef(false);
   const lastPresetIdRef = useRef<string>(preset.id);
@@ -86,6 +126,10 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const [isPanning, setIsPanning] = useState(false);
   const [cursorMm, setCursorMm] = useState<{ x: number; y: number } | null>(null);
   const [hoveredFrame, setHoveredFrame] = useState<PlacedFrame | null>(null);
+  const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
+  const [swapSourceFrameId, setSwapSourceFrameId] = useState<string | null>(null);
+  const [isSnapshotsOpen, setIsSnapshotsOpen] = useState(false);
+  const restoreBtnRef = useRef<HTMLButtonElement | null>(null);
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [transform, setTransform] = useState<ViewportTransform>({
     zoom: 1,
@@ -96,10 +140,55 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const printable = getPrintableArea(preset);
   const activeForm = forms.length > 0 ? forms[activeFormIndex] ?? forms[0] : null;
 
-  // Clear hover tooltip when switching forms or clearing layout
+  // Clear hover tooltip and frame selection when switching forms or clearing layout
   useEffect(() => {
     setHoveredFrame(null);
+    setSelectedFrameId(null);
+    setSwapSourceFrameId(null);
   }, [activeForm?.id, forms.length]);
+
+  useEffect(() => {
+    if (!swapSourceFrameId && !selectedFrameId) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.code === 'Escape') {
+        if (swapSourceFrameId) {
+          setSwapSourceFrameId(null);
+        } else {
+          setSelectedFrameId(null);
+        }
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [swapSourceFrameId, selectedFrameId]);
+
+  const selectedFrame = useMemo(() => {
+    if (!activeForm || !selectedFrameId) return null;
+    return activeForm.frames.find((f) => f.id === selectedFrameId) ?? null;
+  }, [activeForm, selectedFrameId]);
+
+  const swapEligibleFrameIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!activeForm || !swapSourceFrameId) return ids;
+    const src = activeForm.frames.find((f) => f.id === swapSourceFrameId);
+    if (!src) return ids;
+    for (const candidate of activeForm.frames) {
+      if (canSwapFrames(src, candidate, jobsById)) {
+        ids.add(candidate.id);
+      }
+    }
+    return ids;
+  }, [activeForm, swapSourceFrameId, jobsById]);
+
+  const hasAnySwappableFrame = useMemo(() => {
+    if (!activeForm || !selectedFrame) return false;
+    return activeForm.frames.some((f) => canSwapFrames(selectedFrame, f, jobsById));
+  }, [activeForm, selectedFrame, jobsById]);
+
+  const compatibleReplaceJobs = useMemo(() => {
+    if (!selectedFrame) return [];
+    return getCompatibleJobsForSlot(selectedFrame, queue);
+  }, [selectedFrame, queue]);
 
   const cropMarkSegments = useMemo(() => {
     if (!activeForm || !showCropMarks || !cropMarks.enabled) return [];
@@ -225,6 +314,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     const targetEl = event.target as Element | null;
     const frameGroup = targetEl?.closest('[data-frame-job-id]');
     const clickedJobId = frameGroup?.getAttribute('data-frame-job-id') ?? null;
+    const clickedFrameId = frameGroup?.getAttribute('data-frame-id') ?? null;
 
     isPanningRef.current = true;
     setIsPanning(true);
@@ -234,6 +324,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       panX: transform.panX,
       panY: transform.panY,
       clickedJobId,
+      clickedFrameId,
     };
     event.currentTarget.setPointerCapture(event.pointerId);
   };
@@ -277,7 +368,17 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     const dx = event.clientX - panStartRef.current.clientX;
     const dy = event.clientY - panStartRef.current.clientY;
     if (Math.hypot(dx, dy) < 4) {
-      onSelectJob(panStartRef.current.clickedJobId);
+      const { clickedFrameId, clickedJobId } = panStartRef.current;
+      if (swapSourceFrameId) {
+        if (clickedFrameId && swapEligibleFrameIds.has(clickedFrameId)) {
+          onSwapFrames(swapSourceFrameId, clickedFrameId);
+          setSelectedFrameId(clickedFrameId);
+        }
+        setSwapSourceFrameId(null);
+        return;
+      }
+      setSelectedFrameId(clickedFrameId);
+      onSelectJob(clickedJobId);
     }
   };
 
@@ -361,6 +462,69 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
 
         {/* Right Controls: Layer Toggles + View Mode Switch */}
         <div className="flex items-center gap-2 shrink-0">
+          {activeForm && (
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onCycleFormLayout}
+                title={t('canvas.cycleLayoutTitle')}
+                className="h-7 px-2 rounded-md border border-[#30363D] bg-[#0D1117] hover:bg-[#1C2128] hover:border-[#3B82F6]/60 text-[11.5px] font-medium text-[#E6EDF3] flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-[#3B82F6]" />
+                <span>{t('canvas.cycleLayoutBtn')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onCycleAllFormsLayout}
+                title={t('canvas.cycleAllLayoutsTitle')}
+                className="h-7 px-2 rounded-md border border-[#30363D] bg-[#0D1117] hover:bg-[#1C2128] hover:border-[#10B981]/60 text-[11.5px] font-medium text-[#8B949E] hover:text-[#E6EDF3] flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className="w-3 h-3 text-[#10B981]" />
+                <span>{t('canvas.cycleAllLayoutsBtn')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onSaveSnapshot}
+                title={t('canvas.saveSnapshotTitle')}
+                className={`h-7 px-2 rounded-md border text-[11.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                  savedSnapshots.length > 0
+                    ? 'bg-[#3B82F6]/15 border-[#3B82F6]/45 text-[#93C5FD]'
+                    : 'bg-[#0D1117] border-[#30363D] text-[#8B949E] hover:text-[#E6EDF3] hover:bg-[#1C2128]'
+                }`}
+              >
+                <Bookmark className="w-3.5 h-3.5" />
+                <span>{t('canvas.saveSnapshotBtn')}</span>
+              </button>
+              {savedSnapshots.length > 0 && (
+                <button
+                  ref={restoreBtnRef}
+                  type="button"
+                  onClick={() => setIsSnapshotsOpen((prev) => !prev)}
+                  title={t('canvas.snapshotsTitle', { count: savedSnapshots.length })}
+                  className="h-7 px-2 rounded-md border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-[11.5px] font-medium text-amber-200 flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>
+                    {t('canvas.restoreSnapshotBtn')} ({savedSnapshots.length})
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <SavedLayoutsPopover
+            isOpen={isSnapshotsOpen && savedSnapshots.length > 0}
+            anchorEl={restoreBtnRef.current}
+            snapshots={savedSnapshots}
+            onClose={() => setIsSnapshotsOpen(false)}
+            onRestore={onRestoreSnapshot}
+            onDelete={onDeleteSnapshot}
+            onClearAll={() => {
+              onClearSnapshots();
+              setIsSnapshotsOpen(false);
+            }}
+          />
+
           <button
             type="button"
             onClick={onToggleCutLines}
@@ -504,6 +668,28 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               filter="url(#sheet-shadow)"
             />
 
+            {/* Top Gripper Margin (Клапан) highlighted in red */}
+            {preset.margins.top > 0 && (
+              <g pointerEvents="none">
+                <rect
+                  x={0}
+                  y={0}
+                  width={preset.widthMm}
+                  height={preset.margins.top}
+                  fill="#DC2626"
+                  fillOpacity={0.78}
+                />
+                <line
+                  x1={0}
+                  y1={preset.margins.top}
+                  x2={preset.widthMm}
+                  y2={preset.margins.top}
+                  stroke="#EF4444"
+                  strokeWidth={px(1.2)}
+                />
+              </g>
+            )}
+
             {/* Inner Printable Working Field */}
             {workW > 0 && workH > 0 && (
               <rect
@@ -563,6 +749,9 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                 jobsById={jobsById}
                 viewMode={viewMode}
                 selectedJobId={selectedJobId}
+                selectedFrameId={selectedFrameId}
+                swapSourceFrameId={swapSourceFrameId}
+                swapEligibleFrameIds={swapEligibleFrameIds}
                 hoveredFrameId={hoveredFrame?.id ?? null}
                 effectiveScale={effectiveScale}
                 onHoverFrame={handleHoverFrame}
@@ -712,6 +901,105 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
             </g>
           </g>
         </svg>
+
+        {/* Floating Manual Frame Edit Bar */}
+        {activeForm && selectedFrame && (
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 rounded-lg bg-[#161B22]/95 border border-[#30363D] shadow-2xl shadow-black/70 px-3 py-1.5 backdrop-blur-sm max-w-[94%]">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: selectedFrame.colorTag }}
+              />
+              <span className="text-[11.5px] font-mono text-[#3B82F6] font-semibold shrink-0">
+                #{selectedFrame.indexOnForm}
+              </span>
+              <span className="text-[12px] text-[#E6EDF3] font-medium truncate max-w-[160px]">
+                {selectedFrame.fileName}
+              </span>
+            </div>
+
+            <div className="h-4 w-px bg-[#30363D] shrink-0" />
+
+            {swapSourceFrameId === selectedFrame.id ? (
+              <div className="flex items-center gap-2">
+                <span className="text-[11.5px] text-[#10B981] whitespace-nowrap">
+                  {t('frameEdit.swapHint')}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSwapSourceFrameId(null)}
+                  className="px-2 py-1 text-[11px] rounded border border-[#30363D] text-[#E6EDF3] hover:bg-[#21262D] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {t('frameEdit.swapCancel')}
+                </button>
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={!hasAnySwappableFrame}
+                  onClick={() => setSwapSourceFrameId(selectedFrame.id)}
+                  title={
+                    hasAnySwappableFrame
+                      ? t('frameEdit.swapBtn')
+                      : t('frameEdit.swapUnavailable')
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium rounded border border-[#30363D] bg-[#0D1117] text-[#E6EDF3] hover:bg-[#21262D] hover:border-[#3B82F6]/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-[#3B82F6]" />
+                  <span>{t('frameEdit.swapBtn')}</span>
+                </button>
+
+                {compatibleReplaceJobs.length > 0 && (
+                  <CustomSelect
+                    value=""
+                    placeholder={t('frameEdit.replacePlaceholder')}
+                    options={compatibleReplaceJobs.map((job) => ({
+                      value: job.id,
+                      label: job.fileName,
+                      sublabel: `${job.trimWidthMm}×${job.trimHeightMm} ${t('common.mm')}`,
+                    }))}
+                    onChange={(targetJobId) => {
+                      if (targetJobId) {
+                        onReplaceFrameJob(selectedFrame.id, targetJobId);
+                      }
+                    }}
+                    className="w-[175px] text-[11.5px]"
+                  />
+                )}
+
+                <button
+                  type="button"
+                  disabled={activeForm.frames.length <= 1}
+                  onClick={() => {
+                    onRemoveFrame(selectedFrame.id);
+                    setSelectedFrameId(null);
+                  }}
+                  title={
+                    activeForm.frames.length > 1
+                      ? t('frameEdit.removeBtn')
+                      : t('frameEdit.removeLastHint')
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] rounded border border-[#30363D] bg-[#0D1117] text-[#8B949E] hover:text-red-400 hover:border-red-500/50 hover:bg-red-500/10 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setSwapSourceFrameId(null);
+                setSelectedFrameId(null);
+              }}
+              aria-label={t('common.close')}
+              className="p-1 rounded text-[#8B949E] hover:text-[#E6EDF3] hover:bg-[#21262D] transition-colors cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Floating Frame Hover Tooltip */}
         {hoveredFrame && !isPanning && (

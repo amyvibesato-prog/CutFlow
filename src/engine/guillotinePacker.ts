@@ -72,6 +72,103 @@ function floor1(value: number): number {
   return Math.floor(value * 10 + 1e-6) / 10;
 }
 
+function calcSimpleGrid(
+  w: number,
+  h: number,
+  areaW: number,
+  areaH: number,
+  gutterMm: number
+): { cols: number; rows: number; total: number } {
+  if (w <= 0 || h <= 0 || w > areaW + EPS || h > areaH + EPS) {
+    return { cols: 0, rows: 0, total: 0 };
+  }
+  const cols = Math.floor((areaW + gutterMm + EPS) / (w + gutterMm));
+  const rows = Math.floor((areaH + gutterMm + EPS) / (h + gutterMm));
+  return { cols, rows, total: cols * rows };
+}
+
+interface TCutPlan {
+  splitAxis: 'horizontal' | 'vertical';
+  primaryOri: GeometryOrientation;
+  secondaryOri: GeometryOrientation;
+  primaryCols: number;
+  primaryRows: number;
+  secondaryCols: number;
+  secondaryRows: number;
+  totalSlots: number;
+}
+
+function findBestTCutPlan(
+  orientations: GeometryOrientation[],
+  printableWidthMm: number,
+  printableHeightMm: number,
+  gutterMm: number
+): TCutPlan | null {
+  if (orientations.length < 2) return null;
+
+  let best: TCutPlan | null = null;
+  const pairs: Array<[GeometryOrientation, GeometryOrientation]> = [
+    [orientations[0], orientations[1]],
+    [orientations[1], orientations[0]],
+  ];
+
+  for (const [oriA, oriB] of pairs) {
+    const gridA = calcSimpleGrid(
+      oriA.widthMm,
+      oriA.heightMm,
+      printableWidthMm,
+      printableHeightMm,
+      gutterMm
+    );
+
+    // 1. Horizontal through-cut: top rows in oriA, bottom remainder in oriB
+    for (let r = 1; r <= gridA.rows; r += 1) {
+      const usedH = r * oriA.heightMm + (r - 1) * gutterMm;
+      const remH = printableHeightMm - usedH - gutterMm;
+      if (remH < oriB.heightMm - EPS) continue;
+      const gridB = calcSimpleGrid(oriB.widthMm, oriB.heightMm, printableWidthMm, remH, gutterMm);
+      if (gridB.total <= 0) continue;
+      const totalSlots = gridA.cols * r + gridB.total;
+      if (!best || totalSlots > best.totalSlots) {
+        best = {
+          splitAxis: 'horizontal',
+          primaryOri: oriA,
+          secondaryOri: oriB,
+          primaryCols: gridA.cols,
+          primaryRows: r,
+          secondaryCols: gridB.cols,
+          secondaryRows: gridB.rows,
+          totalSlots,
+        };
+      }
+    }
+
+    // 2. Vertical through-cut: left cols in oriA, right remainder in oriB
+    for (let c = 1; c <= gridA.cols; c += 1) {
+      const usedW = c * oriA.widthMm + (c - 1) * gutterMm;
+      const remW = printableWidthMm - usedW - gutterMm;
+      if (remW < oriB.widthMm - EPS) continue;
+      const gridB = calcSimpleGrid(oriB.widthMm, oriB.heightMm, remW, printableHeightMm, gutterMm);
+      if (gridB.total <= 0) continue;
+      const totalSlots = c * gridA.rows + gridB.total;
+      if (!best || totalSlots > best.totalSlots) {
+        best = {
+          splitAxis: 'vertical',
+          primaryOri: oriA,
+          secondaryOri: oriB,
+          primaryCols: c,
+          primaryRows: gridA.rows,
+          secondaryCols: gridB.cols,
+          secondaryRows: gridB.rows,
+          totalSlots,
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
 export function calculateMaxCapacityOnSheet(
   normalizedJob: NormalizedJob,
   printableWidthMm: number,
@@ -90,24 +187,38 @@ export function calculateMaxCapacityOnSheet(
   };
 
   for (const ori of normalizedJob.orientations) {
-    const cols =
-      ori.widthMm <= printableWidthMm + EPS
-        ? Math.floor((printableWidthMm + gutterMm + EPS) / (ori.widthMm + gutterMm))
-        : 0;
-    const rows =
-      ori.heightMm <= printableHeightMm + EPS
-        ? Math.floor((printableHeightMm + gutterMm + EPS) / (ori.heightMm + gutterMm))
-        : 0;
-    const slots = cols * rows;
+    const grid = calcSimpleGrid(
+      ori.widthMm,
+      ori.heightMm,
+      printableWidthMm,
+      printableHeightMm,
+      gutterMm
+    );
 
-    if (slots > best.maxSlots) {
+    if (grid.total > best.maxSlots) {
       best = {
-        maxSlots: slots,
-        cols,
-        rows,
+        maxSlots: grid.total,
+        cols: grid.cols,
+        rows: grid.rows,
         orientation: ori,
       };
     }
+  }
+
+  // Also check mixed-orientation T-cut guillotine layout when rotation is allowed
+  const tCut = findBestTCutPlan(
+    normalizedJob.orientations,
+    printableWidthMm,
+    printableHeightMm,
+    gutterMm
+  );
+  if (tCut && tCut.totalSlots > best.maxSlots) {
+    best = {
+      maxSlots: tCut.totalSlots,
+      cols: tCut.primaryCols,
+      rows: tCut.primaryRows,
+      orientation: tCut.primaryOri,
+    };
   }
 
   return best;
@@ -517,6 +628,510 @@ function packDirectionalCandidate(
   };
 }
 
+function packMixedOrientationTCutCandidate(
+  slotRequests: SlotRequest[],
+  preset: SheetPreset,
+  printableWidthMm: number,
+  printableHeightMm: number,
+  gutterMm: number
+): InternalPackedCandidate | null {
+  const activeReqs = slotRequests.filter((r) => r.count > 0);
+  if (activeReqs.length === 0) return null;
+
+  // Applies when all requested jobs share the same geometry class and allow rotation
+  const firstKey = activeReqs[0].normalizedJob.geometryKey;
+  if (!activeReqs.every((r) => r.normalizedJob.geometryKey === firstKey)) {
+    return null;
+  }
+  const orientations = activeReqs[0].normalizedJob.orientations;
+  if (orientations.length < 2) return null;
+
+  const tCut = findBestTCutPlan(
+    orientations,
+    printableWidthMm,
+    printableHeightMm,
+    gutterMm
+  );
+  if (!tCut) return null;
+
+  // Build flat job list up to totalSlots
+  const jobQueue: PrintJobItem[] = [];
+  for (const req of activeReqs) {
+    for (let i = 0; i < req.count; i += 1) {
+      jobQueue.push(req.normalizedJob.job);
+    }
+  }
+
+  interface RawRect {
+    job: PrintJobItem;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    rotated: boolean;
+    zone: 0 | 1;
+  }
+
+  const rawRects: RawRect[] = [];
+  let cursor = 0;
+
+  // Fill primary zone
+  for (let r = 0; r < tCut.primaryRows && cursor < jobQueue.length; r += 1) {
+    for (let c = 0; c < tCut.primaryCols && cursor < jobQueue.length; c += 1) {
+      rawRects.push({
+        job: jobQueue[cursor++],
+        x: c * (tCut.primaryOri.widthMm + gutterMm),
+        y: r * (tCut.primaryOri.heightMm + gutterMm),
+        w: tCut.primaryOri.widthMm,
+        h: tCut.primaryOri.heightMm,
+        rotated: tCut.primaryOri.rotated,
+        zone: 0,
+      });
+    }
+  }
+
+  const primaryUsedW =
+    tCut.primaryCols * tCut.primaryOri.widthMm +
+    Math.max(0, tCut.primaryCols - 1) * gutterMm;
+  const primaryUsedH =
+    tCut.primaryRows * tCut.primaryOri.heightMm +
+    Math.max(0, tCut.primaryRows - 1) * gutterMm;
+
+  const secOffsetX = tCut.splitAxis === 'vertical' ? primaryUsedW + gutterMm : 0;
+  const secOffsetY = tCut.splitAxis === 'horizontal' ? primaryUsedH + gutterMm : 0;
+
+  // Fill secondary rotated zone
+  for (let r = 0; r < tCut.secondaryRows && cursor < jobQueue.length; r += 1) {
+    for (let c = 0; c < tCut.secondaryCols && cursor < jobQueue.length; c += 1) {
+      rawRects.push({
+        job: jobQueue[cursor++],
+        x: secOffsetX + c * (tCut.secondaryOri.widthMm + gutterMm),
+        y: secOffsetY + r * (tCut.secondaryOri.heightMm + gutterMm),
+        w: tCut.secondaryOri.widthMm,
+        h: tCut.secondaryOri.heightMm,
+        rotated: tCut.secondaryOri.rotated,
+        zone: 1,
+      });
+    }
+  }
+
+  if (rawRects.length === 0) return null;
+
+  let maxW = 0;
+  let maxH = 0;
+  for (const r of rawRects) {
+    if (r.x + r.w > maxW) maxW = r.x + r.w;
+    if (r.y + r.h > maxH) maxH = r.y + r.h;
+  }
+
+  const originX = round1(
+    preset.margins.left + floor1(Math.max(0, (printableWidthMm - maxW) / 2))
+  );
+  const originY = round1(
+    preset.margins.top + floor1(Math.max(0, (printableHeightMm - maxH) / 2))
+  );
+
+  const frames: PlacedFrame[] = [];
+  const placedCountsByJobId = new Map<string, number>();
+  const cutLines: GuillotineCutLine[] = [];
+  const seenCuts = new Set<string>();
+
+  const addCut = (
+    orientation: 'horizontal' | 'vertical',
+    positionMm: number,
+    startMm: number,
+    endMm: number,
+    isPrimaryShelfCut: boolean
+  ) => {
+    const pos = round1(positionMm);
+    const s = round1(startMm);
+    const e = round1(endMm);
+    if (e <= s) return;
+    const key = `${orientation}:${pos}:${s}:${e}:${isPrimaryShelfCut ? 1 : 0}`;
+    if (seenCuts.has(key)) return;
+    seenCuts.add(key);
+    cutLines.push({
+      id: `cut-t-${cutLines.length + 1}`,
+      orientation,
+      positionMm: pos,
+      startMm: s,
+      endMm: e,
+      isPrimaryShelfCut,
+    });
+  };
+
+  for (let i = 0; i < rawRects.length; i += 1) {
+    const r = rawRects[i];
+    const xMm = round1(originX + r.x);
+    const yMm = round1(originY + r.y);
+    frames.push({
+      id: `frame-t-${i + 1}`,
+      indexOnForm: i + 1,
+      jobId: r.job.id,
+      fileName: r.job.fileName,
+      xMm,
+      yMm,
+      widthMm: round1(r.w),
+      heightMm: round1(r.h),
+      trimWidthMm: r.job.trimWidthMm,
+      trimHeightMm: r.job.trimHeightMm,
+      bleedMm: r.job.bleedMm,
+      rotated: r.rotated,
+      shelfIndex: r.zone,
+      colorTag: r.job.colorTag,
+    });
+    placedCountsByJobId.set(r.job.id, (placedCountsByJobId.get(r.job.id) ?? 0) + 1);
+  }
+
+  // Primary through-cut separating zone 0 and zone 1 + outer bounding cuts
+  if (tCut.splitAxis === 'horizontal') {
+    addCut('horizontal', originY, 0, preset.widthMm, true);
+    addCut('horizontal', originY + primaryUsedH, 0, preset.widthMm, true);
+    if (gutterMm > 0) {
+      addCut('horizontal', originY + primaryUsedH + gutterMm, 0, preset.widthMm, true);
+    }
+    addCut('horizontal', originY + maxH, 0, preset.widthMm, true);
+  } else {
+    addCut('vertical', originX, 0, preset.heightMm, true);
+    addCut('vertical', originX + primaryUsedW, 0, preset.heightMm, true);
+    if (gutterMm > 0) {
+      addCut('vertical', originX + primaryUsedW + gutterMm, 0, preset.heightMm, true);
+    }
+    addCut('vertical', originX + maxW, 0, preset.heightMm, true);
+  }
+
+  // Internal grid cuts inside each zone
+  for (const f of frames) {
+    const zoneSpanStartX = f.shelfIndex === 1 && tCut.splitAxis === 'vertical' ? originX + secOffsetX : originX;
+    const zoneSpanEndX = f.shelfIndex === 0 && tCut.splitAxis === 'vertical' ? originX + primaryUsedW : originX + maxW;
+    const zoneSpanStartY = f.shelfIndex === 1 && tCut.splitAxis === 'horizontal' ? originY + secOffsetY : originY;
+    const zoneSpanEndY = f.shelfIndex === 0 && tCut.splitAxis === 'horizontal' ? originY + primaryUsedH : originY + maxH;
+
+    addCut('vertical', f.xMm, zoneSpanStartY, zoneSpanEndY, false);
+    addCut('vertical', f.xMm + f.widthMm, zoneSpanStartY, zoneSpanEndY, false);
+    addCut('horizontal', f.yMm, zoneSpanStartX, zoneSpanEndX, false);
+    addCut('horizontal', f.yMm + f.heightMm, zoneSpanStartX, zoneSpanEndX, false);
+  }
+
+  const printableAreaMm2 = Math.max(1, printableWidthMm * printableHeightMm);
+  const usedAreaMm2 = frames.reduce((sum, f) => sum + f.widthMm * f.heightMm, 0);
+  const fillRatio = Math.min(1, usedAreaMm2 / printableAreaMm2);
+  const utilizationPercent = Math.min(100, round1(fillRatio * 100));
+  const wastePercent = Math.max(0, round1(100 - utilizationPercent));
+
+  return {
+    result: {
+      frames,
+      cutLines,
+      placedCountsByJobId,
+      totalPlaced: frames.length,
+      utilizationPercent,
+      wastePercent,
+      shelfCount: 2,
+    },
+    fillRatio,
+    isHomogeneous: false,
+    subCutCount: 2,
+    cutComplexity: cutLines.length + 4,
+  };
+}
+
+function packGuillotine2DCandidate(
+  slotRequests: SlotRequest[],
+  preset: SheetPreset,
+  printableWidthMm: number,
+  printableHeightMm: number,
+  gutterMm: number,
+  splitMode: 'shorter-axis' | 'longer-axis',
+  sortMode: 'area-desc' | 'maxside-desc'
+): InternalPackedCandidate {
+  interface FreeRect {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }
+
+  interface Pending2D {
+    job: PrintJobItem;
+    orientations: GeometryOrientation[];
+    area: number;
+    maxSide: number;
+  }
+
+  const pending: Pending2D[] = [];
+  for (const req of slotRequests) {
+    if (req.count <= 0) continue;
+    const w = req.normalizedJob.job.trimWidthMm;
+    const h = req.normalizedJob.job.trimHeightMm;
+    for (let i = 0; i < req.count; i += 1) {
+      pending.push({
+        job: req.normalizedJob.job,
+        orientations: req.normalizedJob.orientations,
+        area: w * h,
+        maxSide: Math.max(w, h),
+      });
+    }
+  }
+
+  pending.sort((a, b) => {
+    if (sortMode === 'maxside-desc') {
+      if (Math.abs(b.maxSide - a.maxSide) > 0.1) return b.maxSide - a.maxSide;
+      if (Math.abs(b.area - a.area) > 0.1) return b.area - a.area;
+    } else {
+      if (Math.abs(b.area - a.area) > 0.1) return b.area - a.area;
+      if (Math.abs(b.maxSide - a.maxSide) > 0.1) return b.maxSide - a.maxSide;
+    }
+    return a.job.id.localeCompare(b.job.id);
+  });
+
+  const freeRects: FreeRect[] = [{ x: 0, y: 0, w: printableWidthMm, h: printableHeightMm }];
+  const placedRaw: Array<{
+    job: PrintJobItem;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    rotated: boolean;
+  }> = [];
+  const rawCuts: Array<{
+    orientation: 'horizontal' | 'vertical';
+    pos: number;
+    start: number;
+    end: number;
+    primary: boolean;
+  }> = [];
+
+  for (const item of pending) {
+    let bestRectIdx = -1;
+    let bestOri: GeometryOrientation | null = null;
+    let bestShortSide = Infinity;
+    let bestLongSide = Infinity;
+
+    for (let rIdx = 0; rIdx < freeRects.length; rIdx += 1) {
+      const rect = freeRects[rIdx];
+      for (const ori of item.orientations) {
+        if (ori.widthMm <= rect.w + EPS && ori.heightMm <= rect.h + EPS) {
+          const leftoverH = rect.w - ori.widthMm;
+          const leftoverV = rect.h - ori.heightMm;
+          const shortSide = Math.min(leftoverH, leftoverV);
+          const longSide = Math.max(leftoverH, leftoverV);
+
+          if (
+            shortSide < bestShortSide - 0.05 ||
+            (Math.abs(shortSide - bestShortSide) <= 0.05 && longSide < bestLongSide - 0.05)
+          ) {
+            bestShortSide = shortSide;
+            bestLongSide = longSide;
+            bestRectIdx = rIdx;
+            bestOri = ori;
+          }
+        }
+      }
+    }
+
+    if (bestRectIdx < 0 || !bestOri) continue;
+
+    const chosen = freeRects[bestRectIdx];
+    freeRects.splice(bestRectIdx, 1);
+
+    placedRaw.push({
+      job: item.job,
+      x: chosen.x,
+      y: chosen.y,
+      w: bestOri.widthMm,
+      h: bestOri.heightMm,
+      rotated: bestOri.rotated,
+    });
+
+    const remRight = chosen.w - bestOri.widthMm - gutterMm;
+    const remBottom = chosen.h - bestOri.heightMm - gutterMm;
+
+    // Guillotine split: decide whether to split horizontally first or vertically first
+    const splitHorizontalFirst =
+      splitMode === 'shorter-axis' ? remRight >= remBottom : remRight < remBottom;
+
+    if (splitHorizontalFirst) {
+      // Horizontal cut along bottom of placed frame spans chosen.w
+      if (remBottom > EPS) {
+        rawCuts.push({
+          orientation: 'horizontal',
+          pos: chosen.y + bestOri.heightMm,
+          start: chosen.x,
+          end: chosen.x + chosen.w,
+          primary: chosen.x <= EPS && chosen.w >= printableWidthMm - 1,
+        });
+        freeRects.push({
+          x: chosen.x,
+          y: chosen.y + bestOri.heightMm + gutterMm,
+          w: chosen.w,
+          h: remBottom,
+        });
+      }
+      if (remRight > EPS) {
+        rawCuts.push({
+          orientation: 'vertical',
+          pos: chosen.x + bestOri.widthMm,
+          start: chosen.y,
+          end: chosen.y + bestOri.heightMm,
+          primary: false,
+        });
+        freeRects.push({
+          x: chosen.x + bestOri.widthMm + gutterMm,
+          y: chosen.y,
+          w: remRight,
+          h: bestOri.heightMm,
+        });
+      }
+    } else {
+      // Vertical cut along right of placed frame spans chosen.h
+      if (remRight > EPS) {
+        rawCuts.push({
+          orientation: 'vertical',
+          pos: chosen.x + bestOri.widthMm,
+          start: chosen.y,
+          end: chosen.y + chosen.h,
+          primary: chosen.y <= EPS && chosen.h >= printableHeightMm - 1,
+        });
+        freeRects.push({
+          x: chosen.x + bestOri.widthMm + gutterMm,
+          y: chosen.y,
+          w: remRight,
+          h: chosen.h,
+        });
+      }
+      if (remBottom > EPS) {
+        rawCuts.push({
+          orientation: 'horizontal',
+          pos: chosen.y + bestOri.heightMm,
+          start: chosen.x,
+          end: chosen.x + bestOri.widthMm,
+          primary: false,
+        });
+        freeRects.push({
+          x: chosen.x,
+          y: chosen.y + bestOri.heightMm + gutterMm,
+          w: bestOri.widthMm,
+          h: remBottom,
+        });
+      }
+    }
+  }
+
+  let maxW = 0;
+  let maxH = 0;
+  for (const r of placedRaw) {
+    if (r.x + r.w > maxW) maxW = r.x + r.w;
+    if (r.y + r.h > maxH) maxH = r.y + r.h;
+  }
+
+  const originX = round1(
+    preset.margins.left + floor1(Math.max(0, (printableWidthMm - maxW) / 2))
+  );
+  const originY = round1(
+    preset.margins.top + floor1(Math.max(0, (printableHeightMm - maxH) / 2))
+  );
+
+  const frames: PlacedFrame[] = [];
+  const placedCountsByJobId = new Map<string, number>();
+
+  for (let i = 0; i < placedRaw.length; i += 1) {
+    const r = placedRaw[i];
+    frames.push({
+      id: `frame-2d-${i + 1}`,
+      indexOnForm: i + 1,
+      jobId: r.job.id,
+      fileName: r.job.fileName,
+      xMm: round1(originX + r.x),
+      yMm: round1(originY + r.y),
+      widthMm: round1(r.w),
+      heightMm: round1(r.h),
+      trimWidthMm: r.job.trimWidthMm,
+      trimHeightMm: r.job.trimHeightMm,
+      bleedMm: r.job.bleedMm,
+      rotated: r.rotated,
+      shelfIndex: 0,
+      colorTag: r.job.colorTag,
+    });
+    placedCountsByJobId.set(r.job.id, (placedCountsByJobId.get(r.job.id) ?? 0) + 1);
+  }
+
+  const cutLines: GuillotineCutLine[] = [];
+  const seenCuts = new Set<string>();
+  const addCut = (
+    orientation: 'horizontal' | 'vertical',
+    positionMm: number,
+    startMm: number,
+    endMm: number,
+    isPrimaryShelfCut: boolean
+  ) => {
+    const pos = round1(positionMm);
+    const s = round1(startMm);
+    const e = round1(endMm);
+    if (e <= s) return;
+    const key = `${orientation}:${pos}:${s}:${e}:${isPrimaryShelfCut ? 1 : 0}`;
+    if (seenCuts.has(key)) return;
+    seenCuts.add(key);
+    cutLines.push({
+      id: `cut-2d-${cutLines.length + 1}`,
+      orientation,
+      positionMm: pos,
+      startMm: s,
+      endMm: e,
+      isPrimaryShelfCut,
+    });
+  };
+
+  if (frames.length > 0) {
+    addCut('horizontal', originY, 0, preset.widthMm, true);
+    addCut('horizontal', originY + maxH, 0, preset.widthMm, true);
+    addCut('vertical', originX, originY, originY + maxH, false);
+    addCut('vertical', originX + maxW, originY, originY + maxH, false);
+
+    for (const c of rawCuts) {
+      if (c.orientation === 'horizontal') {
+        const yPos = originY + c.pos;
+        const x1 = c.primary ? 0 : originX + c.start;
+        const x2 = c.primary ? preset.widthMm : originX + Math.min(c.end, maxW);
+        addCut('horizontal', yPos, x1, x2, c.primary);
+        if (gutterMm > 0) {
+          addCut('horizontal', yPos + gutterMm, x1, x2, c.primary);
+        }
+      } else {
+        const xPos = originX + c.pos;
+        const y1 = c.primary ? 0 : originY + c.start;
+        const y2 = c.primary ? preset.heightMm : originY + Math.min(c.end, maxH);
+        addCut('vertical', xPos, y1, y2, c.primary);
+        if (gutterMm > 0) {
+          addCut('vertical', xPos + gutterMm, y1, y2, c.primary);
+        }
+      }
+    }
+  }
+
+  const printableAreaMm2 = Math.max(1, printableWidthMm * printableHeightMm);
+  const usedAreaMm2 = frames.reduce((sum, f) => sum + f.widthMm * f.heightMm, 0);
+  const fillRatio = Math.min(1, usedAreaMm2 / printableAreaMm2);
+  const utilizationPercent = Math.min(100, round1(fillRatio * 100));
+  const wastePercent = Math.max(0, round1(100 - utilizationPercent));
+
+  return {
+    result: {
+      frames,
+      cutLines,
+      placedCountsByJobId,
+      totalPlaced: frames.length,
+      utilizationPercent,
+      wastePercent,
+      shelfCount: 1,
+    },
+    fillRatio,
+    isHomogeneous: false,
+    subCutCount: rawCuts.length,
+    cutComplexity: cutLines.length + 6,
+  };
+}
+
 function selectBestCandidate(
   candidates: InternalPackedCandidate[],
   layoutPriority: number
@@ -526,13 +1141,21 @@ function selectBestCandidate(
     return candidates[0].result;
   }
 
+  // Always prefer candidates that fit the maximum number of requested frames
+  // (never drop frames just to simplify cuts when more frames fit cleanly!)
+  const maxPlaced = nonEmpty.reduce((m, c) => Math.max(m, c.result.totalPlaced), 0);
+  const maxPlacedPool =
+    layoutPriority >= 95
+      ? nonEmpty
+      : nonEmpty.filter((c) => c.result.totalPlaced === maxPlaced);
+
+  const pool = maxPlacedPool.length > 0 ? maxPlacedPool : nonEmpty;
   const w = Math.max(0, Math.min(100, layoutPriority)) / 100;
 
   if (w === 0) {
-    // At priority = 0 ("Макс. щільність"): strictly prefer maximum fill/placed count
-    let best = nonEmpty[0];
-    for (let i = 1; i < nonEmpty.length; i += 1) {
-      const c = nonEmpty[i];
+    let best = pool[0];
+    for (let i = 1; i < pool.length; i += 1) {
+      const c = pool[i];
       if (Math.abs(c.fillRatio - best.fillRatio) > 1e-5) {
         if (c.fillRatio > best.fillRatio) best = c;
         continue;
@@ -554,15 +1177,15 @@ function selectBestCandidate(
 
   let minCuts = Infinity;
   let maxCuts = 0;
-  for (const c of nonEmpty) {
+  for (const c of pool) {
     if (c.cutComplexity < minCuts) minCuts = c.cutComplexity;
     if (c.cutComplexity > maxCuts) maxCuts = c.cutComplexity;
   }
 
-  let best = nonEmpty[0];
+  let best = pool[0];
   let bestScore = -Infinity;
 
-  for (const c of nonEmpty) {
+  for (const c of pool) {
     const cutDeltaRatio = maxCuts > 0 ? (c.cutComplexity - minCuts) / maxCuts : 0;
     const mixedPenalty = c.isHomogeneous ? 0 : 0.08;
     const score =
@@ -580,14 +1203,13 @@ function selectBestCandidate(
   return best.result;
 }
 
-export function packSlotsOnSheet(
+function generatePackedCandidates(
   slotRequests: SlotRequest[],
   preset: SheetPreset,
   printableWidthMm: number,
   printableHeightMm: number,
-  gutterMm: number,
-  layoutPriority: number
-): PackedSheetResult {
+  gutterMm: number
+): InternalPackedCandidate[] {
   const freeGroupKeys: string[] = [];
   const defaultRotationChoice = new Map<string, boolean>();
 
@@ -656,5 +1278,189 @@ export function packSlotsOnSheet(
     }
   }
 
+  // Add mixed-orientation T-cut guillotine candidate (e.g. horizontal rows + rotated side/bottom strip)
+  const tCutCandidate = packMixedOrientationTCutCandidate(
+    slotRequests,
+    preset,
+    printableWidthMm,
+    printableHeightMm,
+    gutterMm
+  );
+  if (tCutCandidate) {
+    candidates.push(tCutCandidate);
+  }
+
+  // Add true 2D recursive guillotine candidates with independent per-frame 0°/90° rotation
+  const splitModes: Array<'shorter-axis' | 'longer-axis'> = ['shorter-axis', 'longer-axis'];
+  const sortModes: Array<'area-desc' | 'maxside-desc'> = ['area-desc', 'maxside-desc'];
+  for (const splitMode of splitModes) {
+    for (const sortMode of sortModes) {
+      candidates.push(
+        packGuillotine2DCandidate(
+          slotRequests,
+          preset,
+          printableWidthMm,
+          printableHeightMm,
+          gutterMm,
+          splitMode,
+          sortMode
+        )
+      );
+    }
+  }
+
+  return candidates;
+}
+
+function layoutGeometrySignature(packed: PackedSheetResult): string {
+  const parts = packed.frames
+    .map(
+      (f) =>
+        `${f.jobId}@${Math.round(f.xMm)}:${Math.round(f.yMm)}:${Math.round(f.widthMm)}x${Math.round(f.heightMm)}`
+    )
+    .sort();
+  return parts.join('|');
+}
+
+function mirrorPackedLayout(
+  packed: PackedSheetResult,
+  preset: SheetPreset,
+  axis: 'x' | 'y'
+): PackedSheetResult {
+  const workLeft = preset.margins.left;
+  const workTop = preset.margins.top;
+  const workRight = preset.widthMm - preset.margins.right;
+  const workBottom = preset.heightMm - preset.margins.bottom;
+
+  const frames: PlacedFrame[] = packed.frames.map((f, idx) => {
+    const xMm =
+      axis === 'x'
+        ? round1(workLeft + (workRight - (f.xMm + f.widthMm)))
+        : f.xMm;
+    const yMm =
+      axis === 'y'
+        ? round1(workTop + (workBottom - (f.yMm + f.heightMm)))
+        : f.yMm;
+    return {
+      ...f,
+      id: `frame-m${axis}-${idx + 1}`,
+      indexOnForm: idx + 1,
+      xMm,
+      yMm,
+    };
+  });
+
+  const cutLines: GuillotineCutLine[] = packed.cutLines.map((c, idx) => {
+    if (axis === 'x') {
+      if (c.orientation === 'vertical') {
+        return {
+          ...c,
+          id: `cut-mx-${idx + 1}`,
+          positionMm: round1(workLeft + (workRight - c.positionMm)),
+        };
+      }
+      if (!c.isPrimaryShelfCut) {
+        const s = round1(workLeft + (workRight - c.endMm));
+        const e = round1(workLeft + (workRight - c.startMm));
+        return { ...c, id: `cut-mx-${idx + 1}`, startMm: s, endMm: e };
+      }
+    } else {
+      if (c.orientation === 'horizontal') {
+        return {
+          ...c,
+          id: `cut-my-${idx + 1}`,
+          positionMm: round1(workTop + (workBottom - c.positionMm)),
+        };
+      }
+      if (!c.isPrimaryShelfCut) {
+        const s = round1(workTop + (workBottom - c.endMm));
+        const e = round1(workTop + (workBottom - c.startMm));
+        return { ...c, id: `cut-my-${idx + 1}`, startMm: s, endMm: e };
+      }
+    }
+    return { ...c, id: `cut-m${axis}-${idx + 1}` };
+  });
+
+  return {
+    ...packed,
+    frames,
+    cutLines,
+  };
+}
+
+export function packSlotsOnSheet(
+  slotRequests: SlotRequest[],
+  preset: SheetPreset,
+  printableWidthMm: number,
+  printableHeightMm: number,
+  gutterMm: number,
+  layoutPriority: number
+): PackedSheetResult {
+  const candidates = generatePackedCandidates(
+    slotRequests,
+    preset,
+    printableWidthMm,
+    printableHeightMm,
+    gutterMm
+  );
   return selectBestCandidate(candidates, layoutPriority);
+}
+
+export function packSlotsOnSheetVariants(
+  slotRequests: SlotRequest[],
+  preset: SheetPreset,
+  printableWidthMm: number,
+  printableHeightMm: number,
+  gutterMm: number,
+  layoutPriority: number
+): PackedSheetResult[] {
+  const candidates = generatePackedCandidates(
+    slotRequests,
+    preset,
+    printableWidthMm,
+    printableHeightMm,
+    gutterMm
+  );
+
+  const maxPlaced = candidates.reduce(
+    (max, c) => Math.max(max, c.result.totalPlaced),
+    0
+  );
+  if (maxPlaced <= 0) return [];
+
+  const fullCandidates = candidates.filter((c) => c.result.totalPlaced === maxPlaced);
+  const best = selectBestCandidate(fullCandidates, layoutPriority);
+
+  const unique: PackedSheetResult[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (item: PackedSheetResult) => {
+    const sig = layoutGeometrySignature(item);
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      unique.push(item);
+    }
+  };
+
+  pushUnique(best);
+
+  const sortedOthers = [...fullCandidates].sort((a, b) => {
+    if (Math.abs(b.fillRatio - a.fillRatio) > 1e-4) return b.fillRatio - a.fillRatio;
+    return a.cutComplexity - b.cutComplexity;
+  });
+
+  for (const c of sortedOthers) {
+    pushUnique(c.result);
+    if (unique.length >= 6) break;
+  }
+
+  // Also offer horizontal/vertical mirrored arrangements if unique variants are few
+  if (unique.length < 3) {
+    pushUnique(mirrorPackedLayout(best, preset, 'x'));
+  }
+  if (unique.length < 4) {
+    pushUnique(mirrorPackedLayout(best, preset, 'y'));
+  }
+
+  return unique;
 }

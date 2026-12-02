@@ -102,6 +102,41 @@ function markGrayValue(gray: number, channels: Set<string>): void {
   }
 }
 
+function rgbToPrintCmyk(r: number, g: number, b: number): {
+  c: number;
+  m: number;
+  y: number;
+  k: number;
+} {
+  // Calibrated absorption vectors for ISO Coated v2 / FOGRA39 process inks in sRGB:
+  // C ≈ (0, 158, 227)  -> absorb (1.00, 0.38, 0.11)
+  // M ≈ (230, 0, 126)  -> absorb (0.10, 1.00, 0.51)
+  // Y ≈ (255, 237, 0)  -> absorb (0.00, 0.07, 1.00)
+  // Solving [A] * [c, m, y]^T = [1-r, 1-g, 1-b]^T eliminates phantom Y on pure print Magenta
+  // and phantom M on pure print Cyan after ICC RGB rendering.
+  const ar = 1 - r;
+  const ag = 1 - g;
+  const ab = 1 - b;
+
+  // Exact inverse of [[1.00, 0.10, 0.00], [0.38, 1.00, 0.07], [0.11, 0.51, 1.00]]
+  // det = 1*(1 - 0.0357) - 0.10*(0.38 - 0.0077) = 0.9643 - 0.03723 = 0.92707
+  let c = (0.9643 * ar - 0.1 * ag + 0.007 * ab) / 0.92707;
+  let m = (-0.3723 * ar + 1.0 * ag - 0.07 * ab) / 0.92707;
+  let y = (0.0838 * ar - 0.499 * ag + 0.962 * ab) / 0.92707;
+
+  c = Math.max(0, Math.min(1, c));
+  m = Math.max(0, Math.min(1, m));
+  y = Math.max(0, Math.min(1, y));
+
+  const k = Math.min(c, m, y);
+  if (k > 0.05) {
+    c = Math.max(0, c - k);
+    m = Math.max(0, m - k);
+    y = Math.max(0, y - k);
+  }
+  return { c, m, y, k };
+}
+
 function markRgbValues(
   r: number,
   g: number,
@@ -118,16 +153,11 @@ function markRgbValues(
     return;
   }
 
-  const k = 1 - maxC;
-  const denom = 1 - k;
-  const c = denom > 0.001 ? (1 - r - k) / denom : 0;
-  const m = denom > 0.001 ? (1 - g - k) / denom : 0;
-  const y = denom > 0.001 ? (1 - b - k) / denom : 0;
-
-  if (c >= 0.12) channels.add('C');
-  if (m >= 0.12) channels.add('M');
-  if (y >= 0.12) channels.add('Y');
-  if (k >= 0.12) channels.add('K');
+  const { c, m, y, k } = rgbToPrintCmyk(r, g, b);
+  if (c >= 0.15) channels.add('C');
+  if (m >= 0.15) channels.add('M');
+  if (y >= 0.15) channels.add('Y');
+  if (k >= 0.15) channels.add('K');
 }
 
 function resolveColorSpaceEntry(
@@ -526,10 +556,64 @@ function inspectResourcesAndForms(
   channels: Set<string>,
   spotSet: Set<string>,
   visitedStreams: Set<unknown>,
-  state: { hasRasterImages: boolean }
+  state: { hasRasterImages: boolean; hasComplexColorObjects: boolean }
 ): Map<string, ColorSpaceInfo> {
   const csMap = buildResourceColorSpaces(pdfDoc, resources, spotSet);
   if (!resources) return csMap;
+
+  // Inspect /Shading dictionaries (gradients can carry colors not present in main k/K stream)
+  const shadingRaw = resources.get(PDFName.of('Shading'));
+  const shadingDict = shadingRaw ? pdfDoc.context.lookup(shadingRaw) : undefined;
+  if (shadingDict instanceof PDFDict) {
+    for (const [, shRef] of shadingDict.entries()) {
+      const shObj = pdfDoc.context.lookup(shRef);
+      const shDict =
+        shObj instanceof PDFDict
+          ? shObj
+          : shObj instanceof PDFStream
+            ? shObj.dict
+            : undefined;
+      if (shDict) {
+        state.hasComplexColorObjects = true;
+        const shCs = shDict.get(PDFName.of('ColorSpace'));
+        if (shCs) {
+          resolveColorSpaceEntry(pdfDoc, shCs, spotSet);
+        }
+      }
+    }
+  }
+
+  // Inspect /Pattern resources (tiling patterns have their own content streams; shading patterns have gradients)
+  const patternRaw = resources.get(PDFName.of('Pattern'));
+  const patternDict = patternRaw ? pdfDoc.context.lookup(patternRaw) : undefined;
+  if (patternDict instanceof PDFDict) {
+    for (const [, patRef] of patternDict.entries()) {
+      const patObj = pdfDoc.context.lookup(patRef);
+      if (patObj instanceof PDFStream) {
+        if (visitedStreams.has(patObj)) continue;
+        visitedStreams.add(patObj);
+        const patResRaw = patObj.dict.get(PDFName.of('Resources'));
+        const patResLookup = patResRaw ? pdfDoc.context.lookup(patResRaw) : undefined;
+        const patEffRes = patResLookup instanceof PDFDict ? patResLookup : resources;
+        const patCsMap = inspectResourcesAndForms(
+          pdfDoc,
+          patEffRes,
+          channels,
+          spotSet,
+          visitedStreams,
+          state
+        );
+        const mergedPatCs = new Map(csMap);
+        for (const [k, v] of patCsMap.entries()) mergedPatCs.set(k, v);
+        const patText = decodePdfStreamToLatin1(patObj);
+        if (patText) {
+          parseContentStreamChannels(patText, mergedPatCs, channels, state);
+        }
+      } else if (patObj instanceof PDFDict) {
+        state.hasComplexColorObjects = true;
+      }
+    }
+  }
 
   const xobjRaw = resources.get(PDFName.of('XObject'));
   const xobjDict = xobjRaw ? pdfDoc.context.lookup(xobjRaw) : undefined;
@@ -543,7 +627,19 @@ function inspectResourcesAndForms(
     const subtypeName = subtype instanceof PDFName ? subtype.decodeText().replace(/^\/+/, '') : '';
 
     if (subtypeName === 'Image') {
-      state.hasRasterImages = true;
+      const imgMask = pdfDoc.context.lookup(resolved.dict.get(PDFName.of('ImageMask')));
+      const isMask = imgMask && String(imgMask) === 'true';
+      if (!isMask) {
+        const imgCsRaw = resolved.dict.get(PDFName.of('ColorSpace'));
+        const imgCsInfo = imgCsRaw ? resolveColorSpaceEntry(pdfDoc, imgCsRaw, spotSet) : null;
+        if (imgCsInfo?.kind === 'gray') {
+          channels.add('K');
+        } else if (imgCsInfo?.kind === 'separation' && imgCsInfo.channel) {
+          channels.add(imgCsInfo.channel);
+        } else {
+          state.hasRasterImages = true;
+        }
+      }
       continue;
     }
 
@@ -586,16 +682,22 @@ export async function analyzePdfColorChannels(pdfBytes: Uint8Array): Promise<{
   streamChannels: string[];
   spotChannels: string[];
   hasRasterImages: boolean;
+  hasComplexColorObjects: boolean;
 }> {
   const channels = new Set<string>();
   const spotSet = new Set<string>();
   const visitedStreams = new Set<unknown>();
-  const state = { hasRasterImages: false };
+  const state = { hasRasterImages: false, hasComplexColorObjects: false };
 
   try {
     const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
     if (pdfDoc.getPageCount() < 1) {
-      return { streamChannels: [], spotChannels: [], hasRasterImages: false };
+      return {
+        streamChannels: [],
+        spotChannels: [],
+        hasRasterImages: false,
+        hasComplexColorObjects: false,
+      };
     }
 
     const page = pdfDoc.getPage(0);
@@ -632,13 +734,19 @@ export async function analyzePdfColorChannels(pdfBytes: Uint8Array): Promise<{
       parseContentStreamChannels(contentChunks.join('\n'), csMap, channels, state);
     }
   } catch {
-    return { streamChannels: [], spotChannels: [], hasRasterImages: false };
+    return {
+      streamChannels: [],
+      spotChannels: [],
+      hasRasterImages: false,
+      hasComplexColorObjects: false,
+    };
   }
 
   return {
     streamChannels: Array.from(channels),
     spotChannels: Array.from(spotSet),
     hasRasterImages: state.hasRasterImages,
+    hasComplexColorObjects: state.hasComplexColorObjects,
   };
 }
 
@@ -671,9 +779,9 @@ async function analyzeImagePixels(previewDataUrl?: string): Promise<string[] | n
       el.src = previewDataUrl;
     });
 
-    const maxSide = 96;
-    const natW = Math.max(1, img.naturalWidth || 96);
-    const natH = Math.max(1, img.naturalHeight || 96);
+    const maxSide = 160;
+    const natW = Math.max(1, img.naturalWidth || 160);
+    const natH = Math.max(1, img.naturalHeight || 160);
     const scale = Math.min(1, maxSide / Math.max(natW, natH));
     const w = Math.max(1, Math.round(natW * scale));
     const h = Math.max(1, Math.round(natH * scale));
@@ -723,30 +831,26 @@ async function analyzeImagePixels(previewDataUrl?: string): Promise<string[] | n
         continue;
       }
 
-      const k = 1 - maxC;
-      const denom = 1 - k;
-      const c = denom > 0.001 ? (1 - r - k) / denom : 0;
-      const m = denom > 0.001 ? (1 - g - k) / denom : 0;
-      const y = denom > 0.001 ? (1 - b - k) / denom : 0;
+      const { c, m, y, k } = rgbToPrintCmyk(r, g, b);
 
-      if (c >= 0.12) cCount += 1;
-      if (m >= 0.12) mCount += 1;
-      if (y >= 0.12) yCount += 1;
-      if (k >= 0.12) kCount += 1;
+      if (c >= 0.16) cCount += 1;
+      if (m >= 0.16) mCount += 1;
+      if (y >= 0.16) yCount += 1;
+      if (k >= 0.16) kCount += 1;
 
-      if (c >= 0.25) cStrong += 1;
-      if (m >= 0.25) mStrong += 1;
-      if (y >= 0.25) yStrong += 1;
-      if (k >= 0.25) kStrong += 1;
+      if (c >= 0.28) cStrong += 1;
+      if (m >= 0.28) mStrong += 1;
+      if (y >= 0.28) yStrong += 1;
+      if (k >= 0.28) kStrong += 1;
     }
 
     if (nonWhiteCount === 0) {
       return ['K'];
     }
 
-    const ratioThreshold = nonWhiteCount * 0.008;
+    const ratioThreshold = nonWhiteCount * 0.004;
     const isActive = (count: number, strong: number): boolean =>
-      (count > 0 && count >= ratioThreshold) || strong >= 15;
+      (count > 0 && count >= ratioThreshold) || strong >= 6;
 
     const detected: string[] = [];
     if (isActive(cCount, cStrong)) detected.push('C');
@@ -777,12 +881,22 @@ export async function analyzeFileColorChannels(
   previewDataUrl?: string
 ): Promise<string[]> {
   if (fileType === 'PDF' && sourceBytes) {
-    const { streamChannels, spotChannels, hasRasterImages } =
+    const { streamChannels, spotChannels, hasRasterImages, hasComplexColorObjects } =
       await analyzePdfColorChannels(sourceBytes);
 
     const parsedChannels = Array.from(new Set([...streamChannels, ...spotChannels]));
 
-    if (!hasRasterImages && parsedChannels.length > 0) {
+    // For clean vector PDFs with 2+ detected ink channels (or non-K single ink), trust exact stream channels
+    // so RGB preview ICC conversion never injects phantom 4th channels.
+    const isOnlyMonochromeK =
+      parsedChannels.length === 1 && parsedChannels[0] === 'K';
+
+    if (
+      !hasRasterImages &&
+      !hasComplexColorObjects &&
+      parsedChannels.length > 0 &&
+      !isOnlyMonochromeK
+    ) {
       return normalizeColorChannels(parsedChannels);
     }
 

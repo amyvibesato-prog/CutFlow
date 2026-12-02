@@ -1,6 +1,6 @@
 import { PDFDocument } from 'pdf-lib';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { translate } from '../i18n/translations';
 import type { Locale } from '../i18n/types';
 import type {
@@ -10,7 +10,9 @@ import type {
 } from '../types/cutflow';
 import { analyzeFileColorChannels } from './colorAnalyzer';
 
-// Configure pdfjs-dist worker via Vite local bundled URL (100% offline, zero CDN)
+// Configure pdfjs-dist worker via Vite local bundled URL.
+// In packaged Electron, the app is served over custom standard origin cutflow://app/
+// so ES-module workers load natively with zero CORS or file:// restrictions.
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export const SUPPORTED_EXTENSIONS = [
@@ -47,6 +49,25 @@ export function ptToMm(pt: number): number {
 export function pxToMmAtDpi(pixels: number, dpi: number): number {
   if (!Number.isFinite(dpi) || dpi <= 0) return round1((pixels / 300) * 25.4);
   return round1((pixels / dpi) * 25.4);
+}
+
+/**
+ * Extracts print quantity from file name if specified with a quantity unit
+ * (e.g. "_ 5 шт_", "10000шт_Накл.pdf", "10 000 шт", "500pcs", "250 екз.").
+ * Handles regular spaces, non-breaking spaces (\u00A0), underscores, hyphens, etc.
+ */
+export function extractQuantityFromFileName(fileName: string): number | null {
+  const baseName = fileName.replace(/\.[^.]+$/, '');
+  const match = baseName.match(
+    /(?:^|[\s\u00A0_\-(.,])(\d{1,3}(?:[\s\u00A0]\d{3})+|\d+)[\s\u00A0_\-]*(?:шт\.?|екз\.?|pcs\.?|copies|copy)(?=$|[\s\u00A0_\-).,])/iu
+  );
+  if (!match) return null;
+  const digits = match[1].replace(/[\s\u00A0]/g, '');
+  const parsed = Number.parseInt(digits, 10);
+  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 10_000_000) {
+    return null;
+  }
+  return parsed;
 }
 
 function getFileExtension(fileName: string): string {
@@ -282,6 +303,7 @@ async function parsePdfFile(
     // Pass a copy because pdfjs worker transfers/detaches the underlying buffer
     const loadingTask = pdfjsLib.getDocument({
       data: new Uint8Array(sourceBytes),
+      useSystemFonts: true,
     });
     const pdf = await loadingTask.promise;
     try {
@@ -293,13 +315,21 @@ async function parsePdfFile(
       await pdf.cleanup();
       await loadingTask.destroy();
     }
-  } catch {
+  } catch (err) {
+    console.error(
+      '[CutFlow] PDF preview render failed:',
+      file.name,
+      err instanceof Error ? `${err.name}: ${err.message}` : JSON.stringify(err)
+    );
     const fallback = createPdfFallbackDataUrl(file.name, trimWidthMm, trimHeightMm, locale);
     thumbnailDataUrl = fallback;
     previewDataUrl = fallback;
   }
 
   const colorChannels = await analyzeFileColorChannels('PDF', sourceBytes, previewDataUrl);
+
+  const detectedQuantity = extractQuantityFromFileName(file.name) ?? 100;
+  const sourceFilePath = window.cutflowDesktop?.getPathForFile?.(file) || undefined;
 
   return {
     id: `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -311,7 +341,7 @@ async function parsePdfFile(
     bleedMm,
     sourceWidthMm,
     sourceHeightMm,
-    quantity: 100,
+    quantity: detectedQuantity,
     lockRotation: false,
     enabled: true,
     thumbnailDataUrl,
@@ -320,6 +350,7 @@ async function parsePdfFile(
     colorChannels,
     colorDetectedAuto: true,
     sourceBytes,
+    sourceFilePath,
   };
 }
 
@@ -428,6 +459,8 @@ async function parseRasterFile(
   const trimWidthMm = pxToMmAtDpi(pixelWidth, defaultDpi);
   const trimHeightMm = pxToMmAtDpi(pixelHeight, defaultDpi);
   const colorChannels = await analyzeFileColorChannels(fileType, sourceBytes, previewDataUrl);
+  const detectedQuantity = extractQuantityFromFileName(file.name) ?? 100;
+  const sourceFilePath = window.cutflowDesktop?.getPathForFile?.(file) || undefined;
 
   return {
     id: `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -443,7 +476,7 @@ async function parseRasterFile(
     pixelHeight,
     dpi: defaultDpi,
     sizeMode: 'dpi',
-    quantity: 100,
+    quantity: detectedQuantity,
     lockRotation: false,
     enabled: true,
     thumbnailDataUrl,
@@ -452,6 +485,7 @@ async function parseRasterFile(
     colorChannels,
     colorDetectedAuto: true,
     sourceBytes,
+    sourceFilePath,
   };
 }
 

@@ -210,6 +210,17 @@ export const DetailedReportModal: React.FC<DetailedReportModalProps> = ({
   const totalGrossSheets = totalNetSheets + totalMakeReady;
   const avgFill = Number(impositionResult.averageUtilizationPercent.toFixed(1));
   const avgWaste = Number(impositionResult.averageWastePercent.toFixed(1));
+  const totalWasteSheets =
+    Math.round(
+      impositionResult.forms.reduce(
+        (sum, f) => sum + (f.copies * f.wastePercent) / 100,
+        0
+      ) * 10
+    ) / 10;
+  const totalOverrunPcs = aggregatedJobRows.reduce(
+    (sum, row) => sum + Math.max(0, row.produced - row.ordered),
+    0
+  );
   const unfittedJobs = impositionResult.unfittedJobs;
 
   const handleCopyPlainText = async () => {
@@ -242,7 +253,9 @@ export const DetailedReportModal: React.FC<DetailedReportModalProps> = ({
       `${t('report.kpiNetSheets')}: ${totalNetSheets} ${sheets}`,
       `${t('report.kpiMakeready')}: +${totalMakeReady} ${sheets} (${settings.makereadySheets} ${t('panel.makereadyUnit')})`,
       `${t('report.kpiGrossPaper')}: ${totalGrossSheets} ${sheets}`,
-      `${t('report.kpiFillWaste')}: ${avgFill}% / ${avgWaste}%`,
+      `${t('report.kpiFillWaste')}: ${avgFill}% / ${avgWaste}% (~${totalWasteSheets} ${sheets}${
+        totalOverrunPcs > 0 ? `, +${totalOverrunPcs} ${pcs}` : ''
+      })`,
       '',
       t('report.textFormsSection'),
     ];
@@ -297,8 +310,9 @@ export const DetailedReportModal: React.FC<DetailedReportModalProps> = ({
             ? `${diff} ${pcs} (-${pct}%)`
             : `0 ${pcs} (0%)`;
       const placementStr = row.placements
-        .map((p) =>
-          t('report.placementChip', { num: p.formNumber, slots: p.slotsOnForm })
+        .map(
+          (p) =>
+            `${t('report.placementChip', { num: p.formNumber, slots: p.slotsOnForm })} → ${p.slotsOnForm * p.copies} ${pcs}`
         )
         .join(', ');
       lines.push(
@@ -453,6 +467,15 @@ export const DetailedReportModal: React.FC<DetailedReportModalProps> = ({
                   style={{ width: `${Math.min(100, Math.max(0, avgFill))}%` }}
                 />
               </div>
+              <div className="mt-1 text-[10.5px] text-[#8B949E] truncate">
+                ~{totalWasteSheets} {t('common.sheets')}
+                {totalOverrunPcs > 0 && (
+                  <span className="text-amber-300/90">
+                    {' '}
+                    · +{totalOverrunPcs} {t('common.pcs')}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
@@ -501,6 +524,8 @@ export const DetailedReportModal: React.FC<DetailedReportModalProps> = ({
               {impositionResult.forms.map((form, idx) => {
                 const formMakeReady = settings.makereadySheets;
                 const formGross = form.copies + formMakeReady;
+                const formWasteSheets =
+                  Math.round(((form.copies * form.wastePercent) / 100) * 10) / 10;
                 const primaryCuts = form.cutLines.filter(
                   (c) => c.isPrimaryShelfCut
                 ).length;
@@ -523,6 +548,14 @@ export const DetailedReportModal: React.FC<DetailedReportModalProps> = ({
                               {t('panel.gangBadge')}
                             </span>
                           )}
+                          {settings.minSheetsPerForm > 0 &&
+                            form.copies < settings.minSheetsPerForm && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10.5px] font-medium text-amber-300">
+                                {t('panel.belowMinBadge', {
+                                  min: settings.minSheetsPerForm,
+                                })}
+                              </span>
+                            )}
                         </div>
 
                         <span className="text-[#30363D]">•</span>
@@ -550,7 +583,10 @@ export const DetailedReportModal: React.FC<DetailedReportModalProps> = ({
                           / {t('panel.waste')}{' '}
                           <strong className="font-medium text-[#E6EDF3]">
                             {form.wastePercent.toFixed(1)}%
-                          </strong>
+                          </strong>{' '}
+                          <span className="text-[#8B949E]">
+                            (~{formWasteSheets} {t('common.sheets')})
+                          </span>
                         </span>
 
                         <span className="text-[#30363D]">•</span>
@@ -766,17 +802,27 @@ export const DetailedReportModal: React.FC<DetailedReportModalProps> = ({
                             <td className="py-2.5 px-4">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 {row.placements.length > 0 ? (
-                                  row.placements.map((p) => (
-                                    <span
-                                      key={p.formNumber}
-                                      className="px-1.5 py-0.5 rounded bg-[#1C2128] border border-[#30363D] text-[11px] text-[#E6EDF3] whitespace-nowrap"
-                                    >
-                                      {t('report.placementChip', {
-                                        num: p.formNumber,
-                                        slots: p.slotsOnForm,
-                                      })}
-                                    </span>
-                                  ))
+                                  row.placements.map((p) => {
+                                    const formProduced = p.slotsOnForm * p.copies;
+                                    return (
+                                      <span
+                                        key={p.formNumber}
+                                        title={`${t('common.formNumber', { n: p.formNumber })}: ${p.slotsOnForm} × ${p.copies} ${t('common.sheets')} = ${formProduced} ${t('common.pcs')}`}
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#1C2128] border border-[#30363D] text-[11px] text-[#E6EDF3] whitespace-nowrap"
+                                      >
+                                        <span>
+                                          {t('report.placementChip', {
+                                            num: p.formNumber,
+                                            slots: p.slotsOnForm,
+                                          })}
+                                        </span>
+                                        <span className="text-[#484F58]">→</span>
+                                        <span className="font-semibold text-[#93C5FD]">
+                                          {formProduced} {t('common.pcs')}
+                                        </span>
+                                      </span>
+                                    );
+                                  })
                                 ) : (
                                   <span className="text-[#8B949E]">—</span>
                                 )}
